@@ -26,6 +26,10 @@ The patch adds one setting, `COIN`. The default, `btc`, keeps the upstream behav
 - Sends a share that is a block to the node before it replies to the miner. A closed connection, a
   high session difficulty, or a database error does not hold the block back. The pool still reads
   the shares that a miner sent before it disconnected, and it sends each block to the node once.
+- Sends a block to the node again when the `submitblock` call fails, for example on a timeout or
+  when the node is not reachable. It makes up to eight more attempts in about one minute, in the
+  background. An answer from the node, also a rejection, ends the attempts. If no attempt gets an
+  answer, the pool prints the block in its log, so that you can send it with `submitblock`.
 - Refuses a second `mining.authorize` on a connection when it names a different payout address.
   Jobs that the pool already sent on that connection pay the first address.
 - Refuses to start when `COIN` is not valid, when `DEV_FEE_ADDRESS` is not a Bitcoin Cash address,
@@ -54,7 +58,7 @@ npm install
 npx jest
 ```
 
-The test run reports 16 suites and 163 tests.
+The test run reports 16 suites and 173 tests.
 
 ## Configure the pool
 
@@ -105,7 +109,6 @@ Exit code 0 means every requested check passed.
   on Bitcoin Cash today. It was not measured for blocks near the 32 MB limit.
 - The pool does not compare its block size with the node's `sizelimit`. Bitcoin Cash Node reserves
   1,000 bytes for the coinbase transaction, and the pool's coinbase is at most about 250 bytes.
-- The pool does not send a block to the node again if the `submitblock` call fails, as in upstream.
 - A legacy address with a space before or after it is rejected. Bitcoin Cash Node accepts it.
 - A legacy address that starts with `3` and was made by a Bitcoin SegWit wallet (P2SH-wrapped
   SegWit) is accepted, but its coins are not safely spendable on Bitcoin Cash. Use a Bitcoin Cash
@@ -113,6 +116,7 @@ Exit code 0 means every requested check passed.
 
 ## Change history
 
+- **v3:** The pool sends a block again when the `submitblock` call fails.
 - **v2:** Changes after three independent reviews: block submission before the reply and after a
   disconnect, the stricter node check with a Bitcoin Cash checkpoint, legacy P2SH32 addresses, the
   second-authorize rule, and the two new startup checks.

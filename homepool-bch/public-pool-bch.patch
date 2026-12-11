@@ -372,10 +372,10 @@ index ad4bc91..96f9c74 100644
              case AddressType.p2wpkh: {
 diff --git a/src/models/StratumV1Client.bch.spec.ts b/src/models/StratumV1Client.bch.spec.ts
 new file mode 100644
-index 0000000..58caab3
+index 0000000..843a270
 --- /dev/null
 +++ b/src/models/StratumV1Client.bch.spec.ts
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,485 @@
 +import { ConfigService } from '@nestjs/config';
 +import { Test, TestingModule } from '@nestjs/testing';
 +import { TypeOrmModule } from '@nestjs/typeorm';
@@ -704,6 +704,91 @@ index 0000000..58caab3
 +            expect(writes()).toContain(ACCEPTED);
 +        });
 +
++        describe('when the RPC call to the node fails', () => {
++
++            const rpcError = () => Object.assign(new Error('timeout of 10000ms exceeded'), { code: 'ECONNABORTED' });
++            let defaultDelays: number[];
++
++            beforeEach(() => {
++                defaultDelays = (StratumV1Client as any).blockSubmitRetryDelays;
++            });
++            afterEach(() => {
++                (StratumV1Client as any).blockSubmitRetryDelays = defaultDelays;
++            });
++
++            // answers: what SUBMIT_BLOCK gives on each call; the last one repeats.
++            async function submitBlockWithAnswers(answers: any[], delays: number[], settings: { [key: string]: string } = BCH, template: any = BCH_TEMPLATE, user = `${ADDRESS_A}.rig`) {
++                (StratumV1Client as any).blockSubmitRetryDelays = delays;
++                await createClient(settings, template);
++                let call = 0;
++                (bitcoinRpcService.SUBMIT_BLOCK as jest.Mock).mockImplementation(async () => {
++                    events.push('submitblock');
++                    return answers[Math.min(call++, answers.length - 1)];
++                });
++                await connect(user);
++                shareDifficulty(Number.MAX_SAFE_INTEGER);
++                emitMessage(submit(user));
++            }
++
++            it('waits as long as the default delays say', () => {
++                expect((StratumV1Client as any).blockSubmitRetryDelays).toEqual([250, 500, 1000, 2000, 4000, 8000, 15000, 30000]);
++            });
++
++            it('sends the same block again until the node answers', async () => {
++                await submitBlockWithAnswers([rpcError(), rpcError(), 'SUCCESS!'], [20, 20, 20, 20]);
++                await wait(400);
++
++                const calls = (bitcoinRpcService.SUBMIT_BLOCK as jest.Mock).mock.calls;
++                expect(calls.length).toEqual(3);
++                expect(new Set(calls.map(call => call[0])).size).toEqual(1);
++                // The block record has the last answer of the node.
++                expect(blocksService.save).toHaveBeenCalledTimes(1);
++                expect(notificationService.notifySubscribersBlockFound).toHaveBeenCalledTimes(1);
++                expect(notificationService.notifySubscribersBlockFound.mock.calls[0][3]).toEqual('SUCCESS!');
++            });
++
++            it('replies to the miner after the first attempt, and goes on in the background', async () => {
++                await submitBlockWithAnswers([rpcError(), 'SUCCESS!'], [600]);
++                await wait(300);
++                expect(events).toEqual(['submitblock', 'reply']);
++                expect(writes()).toContain(ACCEPTED);
++                expect(blocksService.save).not.toHaveBeenCalled();
++
++                await wait(600);
++                expect(events).toEqual(['submitblock', 'reply', 'submitblock']);
++                expect(blocksService.save).toHaveBeenCalledTimes(1);
++            });
++
++            it('stops after the last delay, prints the block and keeps the block record', async () => {
++                await submitBlockWithAnswers([rpcError()], [10, 10]);
++                await wait(400);
++
++                const calls = (bitcoinRpcService.SUBMIT_BLOCK as jest.Mock).mock.calls;
++                expect(calls.length).toEqual(3);
++                expect((console.error as jest.Mock).mock.calls.map(call => call[0])).toContain(calls[0][0]);
++                expect(blocksService.save).toHaveBeenCalledWith(expect.objectContaining({ blockData: calls[0][0] }));
++            });
++
++            it.each(['SUCCESS!', 'duplicate', 'high-hash', 'inconclusive'])('does not send the block again when the node answers %s', async (answer) => {
++                await submitBlockWithAnswers([answer], [10, 10]);
++                await wait(300);
++                expect(bitcoinRpcService.SUBMIT_BLOCK).toHaveBeenCalledTimes(1);
++            });
++
++            it('sends the block again when the node answers with a JSON-RPC error', async () => {
++                // The node was reached but could not take the call yet (for example code -28, warming up).
++                await submitBlockWithAnswers([{ code: -28, message: 'Loading block index...' }, 'SUCCESS!'], [10, 10]);
++                await wait(300);
++                expect(bitcoinRpcService.SUBMIT_BLOCK).toHaveBeenCalledTimes(2);
++            });
++
++            it('keeps the upstream single attempt on Bitcoin', async () => {
++                await submitBlockWithAnswers([rpcError(), 'SUCCESS!'], [10, 10], BTC, MockRecording1.BLOCK_TEMPLATE, `${BTC_ADDRESS_A}.bitaxe3`);
++                await wait(400);
++                expect(bitcoinRpcService.SUBMIT_BLOCK).toHaveBeenCalledTimes(1);
++            });
++        });
++
 +        it('keeps the upstream order on Bitcoin: reply first, and no block when the reply fails', async () => {
 +            await createClient(BTC, MockRecording1.BLOCK_TEMPLATE);
 +            await connect(`${BTC_ADDRESS_A}.bitaxe3`);
@@ -777,7 +862,7 @@ index 0000000..58caab3
 +    });
 +});
 diff --git a/src/models/StratumV1Client.ts b/src/models/StratumV1Client.ts
-index 541fe96..3fe9a4a 100644
+index 541fe96..1eca2db 100644
 --- a/src/models/StratumV1Client.ts
 +++ b/src/models/StratumV1Client.ts
 @@ -8,6 +8,7 @@ import { firstValueFrom, Subscription } from 'rxjs';
@@ -788,15 +873,18 @@ index 541fe96..3fe9a4a 100644
  import { BlocksService } from '../ORM/blocks/blocks.service';
  import { ClientStatisticsService } from '../ORM/client-statistics/client-statistics.service';
  import { ClientEntity } from '../ORM/client/client.entity';
-@@ -62,6 +63,7 @@ export class StratumV1Client {
+@@ -62,6 +63,10 @@ export class StratumV1Client {
      private lastSentMiningJobTimestamp: number = null;
  
      private miningSubmissionHashes = new Set<string>()
 +    private submittedBlockHashes = new Set<string>();
++    // Bitcoin Cash: the waits, in milliseconds, before each new attempt to
++    // send a block to a node that gave no answer.
++    private static blockSubmitRetryDelays = [250, 500, 1000, 2000, 4000, 8000, 15000, 30000];
  
      constructor(
          public readonly socket: Socket,
-@@ -84,6 +86,16 @@ export class StratumV1Client {
+@@ -84,6 +89,16 @@ export class StratumV1Client {
              (async () => {
                  for (const m of lines.filter(l => l.length > 0)) {
                      if (this.connectionClosed || this.socket.destroyed || this.socket.writableEnded) {
@@ -813,7 +901,7 @@ index 541fe96..3fe9a4a 100644
                          break;
                      }
                      try {
-@@ -237,6 +249,26 @@ export class StratumV1Client {
+@@ -237,6 +252,26 @@ export class StratumV1Client {
                  const errors = await validate(authorizationMessage, validatorOptions);
  
                  if (errors.length === 0) {
@@ -840,7 +928,7 @@ index 541fe96..3fe9a4a 100644
                      this.clientAuthorization = authorizationMessage;
                      if (this.clientSuggestedDifficulty == null && this.clientAuthorization.startingDiff != null && this.clientAuthorization.startingDiff > this.sessionDifficulty) {
                          this.sessionDifficulty = this.clientAuthorization.startingDiff;
-@@ -555,42 +587,64 @@ export class StratumV1Client {
+@@ -555,42 +590,81 @@ export class StratumV1Client {
              submission.extraNonce2,
              timestamp
          );
@@ -889,7 +977,24 @@ index 541fe96..3fe9a4a 100644
 +            this.submittedBlockHashes.add(headerHash);
 +            try {
 +                const found = await sendBlockToNode();
-+                recordFoundBlock(found).catch(e => console.error('Error after the block submission', e));
++                // The reply to the miner does not wait for the new attempts or the block record.
++                (async () => {
++                    // SUBMIT_BLOCK gives the answer of the node as a string. When the
++                    // RPC call failed (timeout, no connection, node not ready), it
++                    // gives the error object. Only then is the block sent again;
++                    // a node that already has the block answers "duplicate".
++                    const delays = StratumV1Client.blockSubmitRetryDelays;
++                    for (let attempt = 0; attempt < delays.length && found.result != null && typeof found.result === 'object'; attempt++) {
++                        console.error(`The node gave no answer to the block. Attempt ${attempt + 2} of ${delays.length + 1} in ${delays[attempt]} ms.`);
++                        await new Promise(resolve => setTimeout(resolve, delays[attempt]));
++                        found.result = await this.bitcoinRpcService.SUBMIT_BLOCK(found.blockHex);
++                    }
++                    if (found.result != null && typeof found.result === 'object') {
++                        console.error(`The node gave no answer to the block in ${delays.length + 1} attempts. Send it by hand with submitblock:`);
++                        console.error(found.blockHex);
++                    }
++                    await recordFoundBlock(found);
++                })().catch(e => console.error('Error after the block submission', e));
 +            } catch (e) {
 +                console.error('Error in the block submission', e);
 +            }
