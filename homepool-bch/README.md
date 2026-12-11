@@ -25,23 +25,47 @@ The patch adds one setting, `COIN`. The default, `btc`, keeps the upstream behav
   any spelling of the address.
 - Sends a share that is a block to the node before it replies to the miner. A closed connection, a
   high session difficulty, or a database error does not hold the block back. The pool still reads
-  the shares that a miner sent before it disconnected, and it sends each block to the node once.
+  the shares that a miner sent before it disconnected, skips the other lines, and sends each block
+  to the node once.
+- Writes the statistics of an accepted share in the background, in the order of the shares, so that
+  a slow database does not delay the next share. Upstream finishes this write before it reads the
+  next line from the miner.
+- Runs each step of the block record on its own: the notification still goes out when the pool
+  cannot save the block in its database.
 - Sends a block to the node again when the `submitblock` call fails, for example on a timeout or
   when the node is not reachable. It makes up to eight more attempts in about one minute, in the
-  background. An answer from the node, also a rejection, ends the attempts. If no attempt gets an
-  answer, the pool prints the block in its log, so that you can send it with `submitblock`.
+  background. An answer from the node, also a rejection, ends the attempts. So does the error that
+  the node cannot decode the block. At the first failure, the pool prints the block in its log
+  and saves the block record, so that you can send the block with `submitblock` if the pool stops.
+  It prints the block again if no attempt gets an answer.
+- Keeps running when the node cannot give a block template, or gives one that the pool cannot
+  read, and asks again each second. Upstream ends the pool process on this error, which also ends
+  the attempts to send a block. This applies when `COIN` is set, to `btc` or `bch`.
+- Uses a limit of 10 seconds for an RPC call when `BITCOIN_RPC_TIMEOUT` is not set to a positive
+  number. With no limit, a call that the node never answers holds a block back. This also applies
+  when `COIN` is set, to `btc` or `bch`.
+- Takes an HTTP answer that is not a JSON-RPC answer, for example an error page from a proxy, as a
+  failed call. Upstream takes such an answer to `submitblock` as success. This also applies when
+  `COIN` is set, to `btc` or `bch`.
 - Refuses a second `mining.authorize` on a connection when it names a different payout address.
   Jobs that the pool already sent on that connection pay the first address.
-- Refuses to start when `COIN` is not valid, when `DEV_FEE_ADDRESS` is not a Bitcoin Cash address,
-  or when external share submission is enabled.
+- Refuses to start when `COIN` or `NETWORK` is not valid, when `DEV_FEE_ADDRESS` is not a Bitcoin
+  Cash address, or when external share submission is enabled. The pool prints the reason and exits
+  with code 1.
 
 When you set `COIN`, to `btc` or `bch`, the pool also checks the node before it sends work:
 
-- The chain name that the node reports must fit `NETWORK`.
+- The chain name that the node reports must fit `NETWORK`. With `NETWORK=testnet`, the name must be
+  one that the nodes of that coin use: `test`, `test4`, `scale`, or `chip` for Bitcoin Cash, and
+  `test`, `testnet4`, or `signet` for Bitcoin.
 - On mainnet, the block hash at a checkpoint height must be the one for that coin. For Bitcoin
   Cash, the checkpoint is block 661648, which Bitcoin, Bitcoin SV, and eCash do not share.
-- If the node gives a different answer, the pool stops. If the node gives no answer, the pool
-  sends no work and checks again.
+- If the node is on a different chain or network, the pool stops. If the node gives no answer, an
+  error, or an answer that is not complete, the pool sends no new work and checks again.
+- The pool repeats the check each time the node reports a new block count or a new chain name. On
+  mainnet, this is one more `getblockhash` call for each block.
+- The pool asks the node for its chain name and block count again before each block template, and
+  takes the template only if the check passes. A block that a miner finds always goes to the node.
 
 When you don't set `COIN`, the pool makes none of these checks and behaves as upstream does.
 
@@ -58,7 +82,7 @@ npm install
 npx jest
 ```
 
-The test run reports 16 suites and 173 tests.
+The test run reports 19 suites and 307 tests.
 
 ## Configure the pool
 
@@ -109,6 +133,21 @@ Exit code 0 means every requested check passed.
   on Bitcoin Cash today. It was not measured for blocks near the 32 MB limit.
 - The pool does not compare its block size with the node's `sizelimit`. Bitcoin Cash Node reserves
   1,000 bytes for the coinbase transaction, and the pool's coinbase is at most about 250 bytes.
+- If you replace the node with a node on another chain that reports the same chain name and the
+  same block count, the pool finds the change at the next block, not before.
+- While the node is down, connected miners keep the last job, and the pool does not disconnect
+  them. Miners with a backup pool do not switch to it. The work is of no use until the node is back.
+- A share line that a miner sends without a line end before it disconnects is not read.
+- As in upstream Public Pool, job IDs are valid for the whole pool. If a miner submits a job ID
+  that the pool sent on another connection, a block still pays the address of the connection that
+  got the job, but the block record names the connection that submitted it. A miner doesn't do this
+  in normal operation.
+- As in upstream Public Pool, the pool applies the version bits from a share with XOR. For the
+  block version that Bitcoin Cash Node uses, `0x20000000`, the result is the same as the mask rule
+  of BIP 310.
+- As in upstream Public Pool, the pool compares floating-point difficulties to decide that a share
+  is a block. The tests show that this never misses a hash at or below the target. A hash that is
+  above the target by less than about one part in 10^15 can go to the node, which rejects it.
 - A legacy address with a space before or after it is rejected. Bitcoin Cash Node accepts it.
 - A legacy address that starts with `3` and was made by a Bitcoin SegWit wallet (P2SH-wrapped
   SegWit) is accepted, but its coins are not safely spendable on Bitcoin Cash. Use a Bitcoin Cash
@@ -116,6 +155,11 @@ Exit code 0 means every requested check passed.
 
 ## Change history
 
+- **v4:** Changes after three more independent reviews: a block share behind other lines on a
+  closed connection, share statistics in the background, the block record steps on their own, the
+  repeated node check, no stop on an incomplete answer from the node, the fixed list of test
+  network names, the startup checks before the `API_PORT` check, no end of the pool on a template
+  error, the early block print, the RPC time limit, and the check for JSON-RPC answers.
 - **v3:** The pool sends a block again when the `submitblock` call fails.
 - **v2:** Changes after three independent reviews: block submission before the reply and after a
   disconnect, the stricter node check with a Bitcoin Cash checkpoint, legacy P2SH32 addresses, the

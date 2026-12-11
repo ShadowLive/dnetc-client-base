@@ -113,11 +113,82 @@ index 4fe77ac..a55294e 100644
  
          const worker = await this.clientService.getBySessionId(address, workerName, sessionId);
          if (worker == null) {
+diff --git a/src/main.spec.ts b/src/main.spec.ts
+new file mode 100644
+index 0000000..963651b
+--- /dev/null
++++ b/src/main.spec.ts
+@@ -0,0 +1,65 @@
++// The startup checks of main.ts. The application itself is not started.
++jest.mock('./app.module', () => ({ AppModule: class { } }));
++jest.mock('@nestjs/core', () => ({ NestFactory: { create: jest.fn(() => { throw new Error('the application must not start in this test'); }) } }));
++
++describe('main', () => {
++
++    const savedEnv = process.env;
++    let exit: jest.SpyInstance;
++    let messages: string[];
++
++    // Loads main.ts with the given environment, as "node dist/main" does.
++    async function start(env: { [key: string]: string }) {
++        process.env = { ...env };
++        jest.isolateModules(() => require('./main'));
++        await new Promise(resolve => setImmediate(resolve));
++    }
++
++    beforeEach(() => {
++        messages = [];
++        // The real process.exit ends the process. Here the first call ends bootstrap().
++        exit = jest.spyOn(process, 'exit').mockImplementation(((code: number) => {
++            messages.push(`exit ${code}`);
++            process.env.API_PORT = undefined;
++            delete process.env.API_PORT;
++        }) as any);
++        jest.spyOn(console, 'error').mockImplementation((message: string) => { messages.push(message); });
++    });
++
++    afterEach(() => {
++        process.env = savedEnv;
++        jest.restoreAllMocks();
++    });
++
++    const NOT_CONFIGURED = 'It appears your environment is not configured, create and populate an .env file.';
++
++    it.each([
++        ['an unknown COIN', { COIN: 'doge', NETWORK: 'mainnet' }, 'Invalid COIN configuration: doge'],
++        ['Bitcoin Cash and the NETWORK constructor', { COIN: 'bch', NETWORK: 'constructor' }, 'Invalid NETWORK configuration for Bitcoin Cash: constructor'],
++        ['Bitcoin Cash and no NETWORK', { COIN: 'bch' }, 'Invalid NETWORK configuration for Bitcoin Cash: undefined'],
++        ['Bitcoin Cash and external share submission', { COIN: 'bch', NETWORK: 'mainnet', EXTERNAL_SHARE_SUBMISSION_ENABLED: 'true' }, 'EXTERNAL_SHARE_SUBMISSION_ENABLED must not be true with COIN=bch: it sends shares to a Bitcoin service.'],
++        ['Bitcoin Cash and a Bitcoin fee address', { COIN: 'bch', NETWORK: 'mainnet', DEV_FEE_ADDRESS: 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq' }, 'DEV_FEE_ADDRESS is not a Bitcoin Cash mainnet address: bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq'],
++    ])('stops with exit code 1 for %s, with and without API_PORT', async (_name, env, message) => {
++        await start(env);
++        // The reason and the exit come first, before the upstream API_PORT message.
++        expect(messages.slice(0, 2)).toEqual([message, 'exit 1']);
++        expect(exit).toHaveBeenCalledTimes(1);
++
++        messages = [];
++        exit.mockClear();
++        await start({ ...env, API_PORT: '3334' });
++        expect(messages.slice(0, 2)).toEqual([message, 'exit 1']);
++        expect(exit).toHaveBeenCalledTimes(1);
++    });
++
++    it.each([
++        ['COIN not set', {}],
++        ['COIN not set and a NETWORK that Bitcoin Cash does not have', { NETWORK: 'constructor', EXTERNAL_SHARE_SUBMISSION_ENABLED: 'true' }],
++        ['COIN=btc', { COIN: 'btc', NETWORK: 'mainnet' }],
++        ['good Bitcoin Cash settings', { COIN: 'bch', NETWORK: 'mainnet' }],
++    ])('keeps the upstream message and makes no exit call with no API_PORT and %s', async (_name, env) => {
++        await start(env);
++        expect(messages).toEqual([NOT_CONFIGURED]);
++        expect(exit).not.toHaveBeenCalled();
++    });
++});
 diff --git a/src/main.ts b/src/main.ts
-index 514c703..9abf43b 100644
+index 514c703..009ccf7 100644
 --- a/src/main.ts
 +++ b/src/main.ts
-@@ -7,6 +7,7 @@ import { readFileSync } from 'fs';
+@@ -7,9 +7,17 @@ import { readFileSync } from 'fs';
  import * as ecc from 'tiny-secp256k1';
  
  import { AppModule } from './app.module';
@@ -125,19 +196,16 @@ index 514c703..9abf43b 100644
  
  async function bootstrap() {
  
-@@ -15,6 +16,12 @@ async function bootstrap() {
-     return;
-   }
- 
++  // Checks only the settings that COIN adds: with COIN not set, nothing changes.
 +  const configurationProblem = checkCoinConfiguration(process.env);
 +  if (configurationProblem != null) {
 +    console.error(configurationProblem);
 +    process.exit(1);
 +  }
 +
-   let options = {};
-   const secure = process.env.API_SECURE?.toLowerCase() == 'true';
-   if (secure) {
+   if (process.env.API_PORT == null) {
+     console.error('It appears your environment is not configured, create and populate an .env file.');
+     return;
 diff --git a/src/models/MiningJob.bch.spec.ts b/src/models/MiningJob.bch.spec.ts
 new file mode 100644
 index 0000000..aee02bf
@@ -372,11 +440,12 @@ index ad4bc91..96f9c74 100644
              case AddressType.p2wpkh: {
 diff --git a/src/models/StratumV1Client.bch.spec.ts b/src/models/StratumV1Client.bch.spec.ts
 new file mode 100644
-index 0000000..843a270
+index 0000000..2cb5b22
 --- /dev/null
 +++ b/src/models/StratumV1Client.bch.spec.ts
-@@ -0,0 +1,485 @@
+@@ -0,0 +1,811 @@
 +import { ConfigService } from '@nestjs/config';
++import * as bitcoinjs from 'bitcoinjs-lib';
 +import { Test, TestingModule } from '@nestjs/testing';
 +import { TypeOrmModule } from '@nestjs/typeorm';
 +import { Socket } from 'net';
@@ -396,6 +465,7 @@ index 0000000..843a270
 +import { ClientService } from '../ORM/client/client.service';
 +import { BitcoinRpcService as MockBitcoinRpcService } from '../services/bitcoin-rpc.service';
 +import { StratumV1JobsService } from '../services/stratum-v1-jobs.service';
++import { decodeBchAddress } from '../utils/coin';
 +import { IMiningInfo } from './bitcoin-rpc/IMiningInfo';
 +import { StratumV1Client } from './StratumV1Client';
 +
@@ -418,6 +488,7 @@ index 0000000..843a270
 +const authorize = (id: number, user: string) => `{"id": ${id}, "method": "mining.authorize", "params": ["${user}", "x"]}`;
 +const suggestDifficulty = (difficulty: number) => `{"id": 4, "method": "mining.suggest_difficulty", "params": [${difficulty}]}`;
 +const submit = (user: string) => `{"id": 5, "method": "mining.submit", "params": ["${user}", "1", "c708000000000000", "64b3f3ec", "ed460d91", "00002000"]}`;
++const CONFIGURE = `{"id": 8, "method": "mining.configure", "params": [["version-rolling"], {"version-rolling.mask": "ffffffff"}]}`;
 +
 +const ACCEPTED = `{"id":5,"error":null,"result":true}\n`;
 +const TOO_LOW = `{"id":5,"result":null,"error":[23,"Difficulty too low",""]}\n`;
@@ -432,6 +503,7 @@ index 0000000..843a270
 +    let addressSettings: AddressSettingsService;
 +    let client: StratumV1Client;
 +    let events: string[];
++    let headers: Buffer[];
 +    let moduleRef: TestingModule;
 +
 +    let socketEmitter: (...args: any[]) => void;
@@ -533,12 +605,34 @@ index 0000000..843a270
 +        expect(writes().some(message => message.includes('"method":"mining.notify"'))).toBe(true);
 +    }
 +
-+    function shareDifficulty(submissionDifficulty: number) {
-+        jest.spyOn(client as any, 'calculateDifficulty').mockReturnValue({ submissionDifficulty, submissionHash: 'share' });
++    // Sets the difficulty of each share in turn; the last one repeats.
++    // The hash stays the real hash of the header that the pool built.
++    function shareDifficulty(...difficulties: number[]) {
++        headers = [];
++        let call = 0;
++        jest.spyOn(client as any, 'calculateDifficulty').mockImplementation((header: Buffer) => {
++            headers.push(header);
++            const { submissionHash } = (StratumV1Client.prototype as any).calculateDifficulty.call(client, header);
++            return { submissionDifficulty: difficulties[Math.min(call++, difficulties.length - 1)], submissionHash };
++        });
 +    }
 +
-+    afterEach(() => {
-+        client.destroy();
++    // The connection ends while the pool writes the "Difficulty too low" reply.
++    function closeAtTooLowReply() {
++        ((client as any).write as jest.Mock).mockImplementation(async (data: string) => {
++            if (data === TOO_LOW) {
++                Object.defineProperty(socket, 'writableEnded', { value: true, configurable: true });
++            }
++            return true;
++        });
++    }
++
++    const submittedBlocks = () => (bitcoinRpcService.SUBMIT_BLOCK as jest.Mock).mock.calls.map(call => call[0] as string);
++
++    afterEach(async () => {
++        // A test that made no client has nothing to close.
++        await client?.destroy();
++        client = undefined;
 +        jest.restoreAllMocks();
 +    });
 +
@@ -564,6 +658,50 @@ index 0000000..843a270
 +            }));
 +            expect(notificationService.notifySubscribersBlockFound).toHaveBeenCalledTimes(1);
 +            expect(writes()).toContain(ACCEPTED);
++        });
++
++        it('sends the node the block that the share proved, complete and unchanged', async () => {
++            await createClient(BCH, BCH_TEMPLATE);
++            await connect(`${ADDRESS_A}.rig`);
++            shareDifficulty(Number.MAX_SAFE_INTEGER);
++
++            emitMessage(submit(`${ADDRESS_A}.rig`));
++            await wait(300);
++
++            expect(submittedBlocks().length).toEqual(1);
++            const blockHex = submittedBlocks()[0];
++            const block = bitcoinjs.Block.fromHex(blockHex);
++            // The header is the one that the difficulty was calculated from.
++            expect(headers.length).toEqual(1);
++            expect(block.toBuffer(true).toString('hex')).toEqual(headers[0].toString('hex'));
++            expect(block.version).toEqual(BCH_TEMPLATE.version ^ 0x00002000);
++            expect(Buffer.from(block.prevHash).reverse().toString('hex')).toEqual(BCH_TEMPLATE.previousblockhash);
++            expect(block.timestamp).toEqual(0x64b3f3ec);
++            expect(block.bits).toEqual(parseInt(BCH_TEMPLATE.bits, 16));
++            expect(block.nonce).toEqual(0xed460d91);
++            // All the template transactions follow the coinbase, in the template order.
++            expect(block.transactions.slice(1).map(tx => tx.toHex())).toEqual(BCH_TEMPLATE.transactions.map(tx => tx.data));
++            expect(block.checkTxRoots()).toBe(true);
++            const coinbase = block.transactions[0];
++            expect(coinbase.hasWitnesses()).toBe(false);
++            expect(coinbase.ins[0].script.toString('hex').endsWith(`${MockRecording1.EXTRA_NONCE}c708000000000000`)).toBe(true);
++            expect(coinbase.outs.length).toEqual(1);
++            expect(coinbase.outs[0].value).toEqual(BCH_TEMPLATE.coinbasevalue);
++            expect(coinbase.outs[0].script.toString('hex')).toEqual(decodeBchAddress(ADDRESS_A, 'regtest').script.toString('hex'));
++            // The block record keeps the same bytes.
++            expect(blocksService.save).toHaveBeenCalledWith(expect.objectContaining({ blockData: blockHex }));
++        });
++
++        it('goes to the node when its difficulty is exactly the network difficulty', async () => {
++            await createClient(BCH, BCH_TEMPLATE);
++            await connect(`${ADDRESS_A}.rig`);
++            const networkDifficulty = (StratumV1JobsService.prototype as any).calculateNetworkDifficulty.call(null, parseInt(BCH_TEMPLATE.bits, 16));
++            shareDifficulty(networkDifficulty);
++
++            emitMessage(submit(`${ADDRESS_A}.rig`));
++            await wait(300);
++
++            expect(bitcoinRpcService.SUBMIT_BLOCK).toHaveBeenCalledTimes(1);
 +        });
 +
 +        it('goes to the node when the miner has gone before the reply', async () => {
@@ -616,6 +754,21 @@ index 0000000..843a270
 +            expect(bitcoinRpcService.SUBMIT_BLOCK).toHaveBeenCalledTimes(1);
 +        });
 +
++        it('goes to the node again when the next share is another block', async () => {
++            await createClient(BCH, BCH_TEMPLATE);
++            await connect(`${ADDRESS_A}.rig`);
++            shareDifficulty(Number.MAX_SAFE_INTEGER);
++
++            emitMessage(submit(`${ADDRESS_A}.rig`));
++            await wait(300);
++            emitMessage(submit(`${ADDRESS_A}.rig`).replace('c708000000000000', 'c708000000000001'));
++            await wait(300);
++
++            expect(submittedBlocks().length).toEqual(2);
++            expect(submittedBlocks()[0]).not.toEqual(submittedBlocks()[1]);
++            expect(blocksService.save).toHaveBeenCalledTimes(2);
++        });
++
 +        it('is not submitted twice when the miner sends the share again in another spelling', async () => {
 +            await createClient(BCH, BCH_TEMPLATE);
 +            await connect(`${ADDRESS_A}.rig`);
@@ -626,6 +779,9 @@ index 0000000..843a270
 +            emitMessage(submit(`${ADDRESS_A}.rig`).replace('ed460d91', 'ED460D91'));
 +            await wait(300);
 +
++            // The pool took the second spelling as a new share with the same header.
++            expect(headers.length).toEqual(2);
++            expect(headers[0].toString('hex')).toEqual(headers[1].toString('hex'));
 +            expect(bitcoinRpcService.SUBMIT_BLOCK).toHaveBeenCalledTimes(1);
 +            expect(blocksService.save).toHaveBeenCalledTimes(1);
 +            expect(notificationService.notifySubscribersBlockFound).toHaveBeenCalledTimes(1);
@@ -634,18 +790,10 @@ index 0000000..843a270
 +        it('goes to the node when it waits behind another share and the miner closes', async () => {
 +            await createClient(BCH, BCH_TEMPLATE);
 +            await connect(`${ADDRESS_A}.rig`, 512);
-+            jest.spyOn(client as any, 'calculateDifficulty')
-+                .mockReturnValueOnce({ submissionDifficulty: 1e-12, submissionHash: 'ordinary' })
-+                // Above the regtest network difficulty, below the session difficulty:
-+                // the pool is done with this line at once and goes on to the next.
-+                .mockReturnValueOnce({ submissionDifficulty: 1, submissionHash: 'block' });
-+            // The connection ends while the pool works on the first of two lines.
-+            ((client as any).write as jest.Mock).mockImplementation(async (data: string) => {
-+                if (data === TOO_LOW) {
-+                    Object.defineProperty(socket, 'writableEnded', { value: true, configurable: true });
-+                }
-+                return true;
-+            });
++            // First an ordinary share. Then one above the regtest network
++            // difficulty and below the session difficulty.
++            shareDifficulty(1e-12, 1);
++            closeAtTooLowReply();
 +            const first = submit(`${ADDRESS_A}.rig`);
 +            const second = first.replace('c708000000000000', 'c708000000000001');
 +            socketEmitter(Buffer.from(`${first}\n${second}\n${authorize(7, `${ADDRESS_A}.rig`)}\n`));
@@ -656,24 +804,153 @@ index 0000000..843a270
 +            expect(writes().some(message => message.includes('"id":7'))).toBe(false);
 +        });
 +
++        it('goes to the node when other lines stand between it and the closed connection', async () => {
++            await createClient(BCH, BCH_TEMPLATE);
++            await connect(`${ADDRESS_A}.rig`, 512);
++            shareDifficulty(1e-12, 1);
++            closeAtTooLowReply();
++            const first = submit(`${ADDRESS_A}.rig`);
++            const block = first.replace('c708000000000000', 'c708000000000001');
++            const lines = [
++                first,
++                CONFIGURE,
++                'not JSON',
++                '\r',
++                '{"id": 9, "method": "mining.suggest_difficulty", "params": [1], "note": "mining.submit"}',
++                authorize(7, `${ADDRESS_A}.mining.submit`),
++                block,
++            ];
++            socketEmitter(Buffer.from(`${lines.join('\n')}\n`));
++            await wait(400);
++
++            expect(bitcoinRpcService.SUBMIT_BLOCK).toHaveBeenCalledTimes(1);
++            expect(headers.length).toEqual(2);
++            // The lines that are not shares got no answer and changed nothing.
++            expect(writes().some(message => /"id":(7|8|9)\b/.test(message))).toBe(false);
++            expect((client as any).clientAuthorization.worker).toEqual('rig');
++            expect(socket.end).not.toHaveBeenCalled();
++        });
++
++        it('goes to the node when the share before it on the closed connection ends with an error', async () => {
++            await createClient(BCH, BCH_TEMPLATE);
++            await connect(`${ADDRESS_A}.rig`, 512);
++            shareDifficulty(1e-12, 1);
++            closeAtTooLowReply();
++            const handleMessage = (StratumV1Client.prototype as any).handleMessage;
++            let line = 0;
++            jest.spyOn(client as any, 'handleMessage').mockImplementation(async (message: string) => {
++                if (++line === 2) {
++                    throw new Error('an error in the second line');
++                }
++                return handleMessage.call(client, message);
++            });
++            const first = submit(`${ADDRESS_A}.rig`);
++            const second = first.replace('c708000000000000', 'c708000000000001');
++            const block = first.replace('c708000000000000', 'c708000000000002');
++            socketEmitter(Buffer.from(`${first}\n${second}\n${block}\n`));
++            await wait(400);
++
++            expect(line).toEqual(3);
++            expect(bitcoinRpcService.SUBMIT_BLOCK).toHaveBeenCalledTimes(1);
++        });
++
++        it('does not take a line with the text mining.submit for a share after the connection closed', async () => {
++            await createClient(BCH, BCH_TEMPLATE);
++            await connect(`${ADDRESS_A}.rig`, 512);
++            shareDifficulty(1e-12);
++            closeAtTooLowReply();
++            const handleMessage = jest.spyOn(client as any, 'handleMessage');
++            const first = submit(`${ADDRESS_A}.rig`);
++            socketEmitter(Buffer.from(`${first}\n${authorize(7, `${ADDRESS_A}.mining.submit`)}\n"mining.submit"\n`));
++            await wait(300);
++
++            expect(handleMessage).toHaveBeenCalledTimes(1);
++        });
++
 +        it('keeps the upstream stop at a closed connection on Bitcoin', async () => {
 +            await createClient(BTC, MockRecording1.BLOCK_TEMPLATE);
 +            await connect(`${BTC_ADDRESS_A}.bitaxe3`, 512);
-+            jest.spyOn(client as any, 'calculateDifficulty')
-+                .mockReturnValueOnce({ submissionDifficulty: 1e-12, submissionHash: 'ordinary' })
-+                .mockReturnValueOnce({ submissionDifficulty: Number.MAX_SAFE_INTEGER, submissionHash: 'block' });
-+            ((client as any).write as jest.Mock).mockImplementation(async (data: string) => {
-+                if (data === TOO_LOW) {
-+                    Object.defineProperty(socket, 'writableEnded', { value: true, configurable: true });
-+                }
-+                return true;
-+            });
++            shareDifficulty(1e-12, Number.MAX_SAFE_INTEGER);
++            closeAtTooLowReply();
 +            const first = submit(`${BTC_ADDRESS_A}.bitaxe3`);
 +            const second = first.replace('c708000000000000', 'c708000000000001');
 +            socketEmitter(Buffer.from(`${first}\n${second}\n`));
 +            await wait(400);
 +
++            expect(headers.length).toEqual(1);
 +            expect(bitcoinRpcService.SUBMIT_BLOCK).not.toHaveBeenCalled();
++        });
++
++        it('does not wait behind the record of the share before it', async () => {
++            await createClient(BCH, BCH_TEMPLATE);
++            await connect(`${ADDRESS_A}.rig`);
++            // The record of the first share waits for the database; in this test, for ever.
++            shareDifficulty(1e-12, Number.MAX_SAFE_INTEGER);
++            const first = submit(`${ADDRESS_A}.rig`);
++            const block = first.replace('c708000000000000', 'c708000000000001');
++            socketEmitter(Buffer.from(`${first}\n${block}\n`));
++            await wait(400);
++
++            expect(moduleRef.get<ClientService>(ClientService).insertQueue.length).toEqual(1);
++            expect(bitcoinRpcService.SUBMIT_BLOCK).toHaveBeenCalledTimes(1);
++            expect(writes().filter(message => message === ACCEPTED).length).toEqual(2);
++        });
++
++        it('keeps the upstream wait for the record of the share before it on Bitcoin', async () => {
++            await createClient(BTC, MockRecording1.BLOCK_TEMPLATE);
++            await connect(`${BTC_ADDRESS_A}.bitaxe3`);
++            shareDifficulty(1e-12, Number.MAX_SAFE_INTEGER);
++            const first = submit(`${BTC_ADDRESS_A}.bitaxe3`);
++            const block = first.replace('c708000000000000', 'c708000000000001');
++            socketEmitter(Buffer.from(`${first}\n${block}\n`));
++            await wait(400);
++
++            expect(headers.length).toEqual(1);
++            expect(bitcoinRpcService.SUBMIT_BLOCK).not.toHaveBeenCalled();
++        });
++
++        it('does not wait for a block record that never ends before the reply', async () => {
++            await createClient(BCH, BCH_TEMPLATE);
++            blocksService.save.mockImplementation(() => new Promise(() => undefined));
++            await connect(`${ADDRESS_A}.rig`);
++            shareDifficulty(Number.MAX_SAFE_INTEGER);
++
++            emitMessage(submit(`${ADDRESS_A}.rig`));
++            await wait(300);
++
++            expect(events).toEqual(['submitblock', 'reply']);
++            expect(blocksService.save).toHaveBeenCalledTimes(1);
++            expect(writes()).toContain(ACCEPTED);
++            // The notification does not wait for the block record either.
++            expect(notificationService.notifySubscribersBlockFound).toHaveBeenCalledTimes(1);
++        });
++
++        it('sends the notification when the block record cannot be saved', async () => {
++            await createClient(BCH, BCH_TEMPLATE);
++            blocksService.save.mockRejectedValue(new Error('database is locked'));
++            await connect(`${ADDRESS_A}.rig`);
++            shareDifficulty(Number.MAX_SAFE_INTEGER);
++
++            emitMessage(submit(`${ADDRESS_A}.rig`));
++            await wait(300);
++
++            expect(blocksService.save).toHaveBeenCalledTimes(1);
++            expect(notificationService.notifySubscribersBlockFound).toHaveBeenCalledTimes(1);
++            expect(socket.end).not.toHaveBeenCalled();
++        });
++
++        it('keeps the upstream stop at a block record that cannot be saved on Bitcoin', async () => {
++            await createClient(BTC, MockRecording1.BLOCK_TEMPLATE);
++            blocksService.save.mockRejectedValue(new Error('database is locked'));
++            await connect(`${BTC_ADDRESS_A}.bitaxe3`);
++            shareDifficulty(Number.MAX_SAFE_INTEGER);
++
++            emitMessage(submit(`${BTC_ADDRESS_A}.bitaxe3`));
++            await wait(300);
++
++            expect(bitcoinRpcService.SUBMIT_BLOCK).toHaveBeenCalledTimes(1);
++            expect(notificationService.notifySubscribersBlockFound).not.toHaveBeenCalled();
++            expect(socket.end).toHaveBeenCalledTimes(1);
 +        });
 +
 +        it('does not wait for the block record or the notification before the reply', async () => {
@@ -752,11 +1029,41 @@ index 0000000..843a270
 +                await wait(300);
 +                expect(events).toEqual(['submitblock', 'reply']);
 +                expect(writes()).toContain(ACCEPTED);
-+                expect(blocksService.save).not.toHaveBeenCalled();
++                // Before the second attempt: the block is in the log and in the
++                // block record, in case the pool stops. The notification waits
++                // for the last answer.
++                expect((console.error as jest.Mock).mock.calls.map(call => call[0])).toContain(submittedBlocks()[0]);
++                expect(blocksService.save).toHaveBeenCalledWith(expect.objectContaining({ blockData: submittedBlocks()[0] }));
++                expect(notificationService.notifySubscribersBlockFound).not.toHaveBeenCalled();
 +
 +                await wait(600);
 +                expect(events).toEqual(['submitblock', 'reply', 'submitblock']);
 +                expect(blocksService.save).toHaveBeenCalledTimes(1);
++                expect(notificationService.notifySubscribersBlockFound).toHaveBeenCalledTimes(1);
++            });
++
++            it('waits for each delay in turn between the attempts', async () => {
++                const times: number[] = [];
++                await submitBlockWithAnswers([rpcError()], [40, 250, 40]);
++                (bitcoinRpcService.SUBMIT_BLOCK as jest.Mock).mockImplementation(async () => {
++                    times.push(Date.now());
++                    return rpcError();
++                });
++                await wait(800);
++
++                expect(times.length).toEqual(4);
++                const gaps = times.slice(1).map((time, i) => time - times[i]);
++                expect(gaps[0]).toBeGreaterThanOrEqual(35);
++                expect(gaps[0]).toBeLessThan(200);
++                expect(gaps[1]).toBeGreaterThanOrEqual(245);
++                expect(gaps[2]).toBeGreaterThanOrEqual(35);
++                expect(gaps[2]).toBeLessThan(200);
++            });
++
++            it('does not print the block when the first attempt gets an answer', async () => {
++                await submitBlockWithAnswers(['SUCCESS!'], [10]);
++                await wait(300);
++                expect((console.error as jest.Mock).mock.calls.map(call => call[0])).not.toContain(submittedBlocks()[0]);
 +            });
 +
 +            it('stops after the last delay, prints the block and keeps the block record', async () => {
@@ -782,6 +1089,38 @@ index 0000000..843a270
 +                expect(bitcoinRpcService.SUBMIT_BLOCK).toHaveBeenCalledTimes(2);
 +            });
 +
++            // What axios gives for an HTTP 500 answer with a JSON-RPC error in its body.
++            const httpError = (code: number, message: string) => Object.assign(new Error('Request failed with status code 500'), {
++                code: 'ERR_BAD_RESPONSE',
++                response: { status: 500, data: { result: null, error: { code, message }, id: 1 } }
++            });
++
++            it.each([
++                ['in an HTTP 500 answer', httpError(-22, 'Block decode failed')],
++                ['as a JSON-RPC error', { code: -22, message: 'Block decode failed' }],
++            ])('does not send the block again when the node could not decode it (%s), and prints it', async (_name, answer) => {
++                await submitBlockWithAnswers([answer, 'SUCCESS!'], [10, 10]);
++                await wait(300);
++
++                expect(bitcoinRpcService.SUBMIT_BLOCK).toHaveBeenCalledTimes(1);
++                const printed = (console.error as jest.Mock).mock.calls.map(call => call[0]);
++                expect(printed).toContain('The node could not decode the block:');
++                expect(printed).toContain(submittedBlocks()[0]);
++                expect(blocksService.save).toHaveBeenCalledTimes(1);
++            });
++
++            it.each([
++                ['the node starts (code -28, HTTP 500)', httpError(-28, 'Loading block index...')],
++                ['the node has another error (code -1)', httpError(-1, 'Internal error')],
++                ['the node is busy (HTTP 503, no JSON)', Object.assign(new Error('Request failed with status code 503'), { code: 'ERR_BAD_RESPONSE', response: { status: 503, data: 'Work queue depth exceeded' } })],
++                ['the answer is an empty error', {}],
++            ])('sends the block again when %s', async (_name, answer) => {
++                await submitBlockWithAnswers([answer, 'SUCCESS!'], [10, 10]);
++                await wait(300);
++                expect(bitcoinRpcService.SUBMIT_BLOCK).toHaveBeenCalledTimes(2);
++                expect(notificationService.notifySubscribersBlockFound.mock.calls[0][3]).toEqual('SUCCESS!');
++            });
++
 +            it('keeps the upstream single attempt on Bitcoin', async () => {
 +                await submitBlockWithAnswers([rpcError(), 'SUCCESS!'], [10, 10], BTC, MockRecording1.BLOCK_TEMPLATE, `${BTC_ADDRESS_A}.bitaxe3`);
 +                await wait(400);
@@ -796,7 +1135,7 @@ index 0000000..843a270
 +            emitMessage(submit(`${BTC_ADDRESS_A}.bitaxe3`));
 +            await wait(300);
 +            expect(events).toEqual(['reply', 'submitblock']);
-+            client.destroy();
++            await client.destroy();
 +            jest.restoreAllMocks();
 +
 +            await createClient(BTC, MockRecording1.BLOCK_TEMPLATE, false);
@@ -819,6 +1158,61 @@ index 0000000..843a270
 +
 +            expect(bitcoinRpcService.SUBMIT_BLOCK).not.toHaveBeenCalled();
 +            expect(writes()).toContain(TOO_LOW);
++        });
++    });
++
++    describe('the records of accepted shares', () => {
++
++        const entity = () => ({ sessionId: MockRecording1.EXTRA_NONCE, address: ADDRESS_A_KEY, clientName: 'rig', userAgent: 'bitaxe v2.2', bestDifficulty: 0, updatedAt: new Date() });
++
++        async function twoAcceptedShares(settings: { [key: string]: string }, template: any, user: string) {
++            await createClient(settings, template);
++            const clientService = moduleRef.get<ClientService>(ClientService);
++            jest.spyOn(clientService, 'insert').mockResolvedValue(entity() as any);
++            jest.spyOn(clientService, 'updateBestDifficultyIfHigher').mockResolvedValue(undefined);
++            jest.spyOn(addressSettings, 'updateBestDifficultyIfHigher').mockResolvedValue(undefined);
++            await connect(user);
++            shareDifficulty(1e-12);
++            const order: string[] = [];
++            let share = 0;
++            jest.spyOn((client as any).statistics, 'addShares').mockImplementation(async () => {
++                const name = `share ${++share}`;
++                order.push(`${name} starts`);
++                await wait(40);
++                order.push(`${name} ends`);
++            });
++            const first = submit(user);
++            socketEmitter(Buffer.from(`${first}\n${first.replace('c708000000000000', 'c708000000000001')}\n`));
++            await wait(300);
++            return order;
++        }
++
++        it('are written one after another on Bitcoin Cash', async () => {
++            const order = await twoAcceptedShares(BCH, BCH_TEMPLATE, `${ADDRESS_A}.rig`);
++            expect(order).toEqual(['share 1 starts', 'share 1 ends', 'share 2 starts', 'share 2 ends']);
++            expect(writes().filter(message => message === ACCEPTED).length).toEqual(2);
++            expect(socket.end).not.toHaveBeenCalled();
++        });
++
++        it('are written one after another on Bitcoin, as upstream', async () => {
++            const order = await twoAcceptedShares(BTC, MockRecording1.BLOCK_TEMPLATE, `${BTC_ADDRESS_A}.bitaxe3`);
++            expect(order).toEqual(['share 1 starts', 'share 1 ends', 'share 2 starts', 'share 2 ends']);
++        });
++
++        it.each([
++            ['Bitcoin Cash', BCH, BCH_TEMPLATE, `${ADDRESS_A}.rig`],
++            ['Bitcoin', BTC, MockRecording1.BLOCK_TEMPLATE, `${BTC_ADDRESS_A}.bitaxe3`],
++        ])('end the connection when one cannot be written on %s', async (_name, settings, template, user) => {
++            await createClient(settings, template);
++            jest.spyOn(moduleRef.get<ClientService>(ClientService), 'insert').mockRejectedValue(new Error('database is locked'));
++            await connect(user);
++            shareDifficulty(1e-12);
++
++            emitMessage(submit(user));
++            await wait(300);
++
++            expect(writes()).toContain(ACCEPTED);
++            expect(socket.end).toHaveBeenCalledTimes(1);
 +        });
 +    });
 +
@@ -862,7 +1256,7 @@ index 0000000..843a270
 +    });
 +});
 diff --git a/src/models/StratumV1Client.ts b/src/models/StratumV1Client.ts
-index 541fe96..1eca2db 100644
+index 541fe96..2be5087 100644
 --- a/src/models/StratumV1Client.ts
 +++ b/src/models/StratumV1Client.ts
 @@ -8,6 +8,7 @@ import { firstValueFrom, Subscription } from 'rxjs';
@@ -873,35 +1267,70 @@ index 541fe96..1eca2db 100644
  import { BlocksService } from '../ORM/blocks/blocks.service';
  import { ClientStatisticsService } from '../ORM/client-statistics/client-statistics.service';
  import { ClientEntity } from '../ORM/client/client.entity';
-@@ -62,6 +63,10 @@ export class StratumV1Client {
+@@ -62,6 +63,12 @@ export class StratumV1Client {
      private lastSentMiningJobTimestamp: number = null;
  
      private miningSubmissionHashes = new Set<string>()
 +    private submittedBlockHashes = new Set<string>();
++    // Bitcoin Cash: the share records of this connection, written one after another.
++    private shareRecords: Promise<void> = Promise.resolve();
 +    // Bitcoin Cash: the waits, in milliseconds, before each new attempt to
 +    // send a block to a node that gave no answer.
 +    private static blockSubmitRetryDelays = [250, 500, 1000, 2000, 4000, 8000, 15000, 30000];
  
      constructor(
          public readonly socket: Socket,
-@@ -84,6 +89,16 @@ export class StratumV1Client {
+@@ -84,7 +91,20 @@ export class StratumV1Client {
              (async () => {
                  for (const m of lines.filter(l => l.length > 0)) {
                      if (this.connectionClosed || this.socket.destroyed || this.socket.writableEnded) {
+-                        break;
++                        if (parseCoin(this.configService.get('COIN')) !== 'bch') {
++                            break;
++                        }
 +                        // Bitcoin Cash: a share that came in before the connection
-+                        // closed can be a block, so it is still checked.
-+                        if (m.includes(eRequestMethod.SUBMIT) && parseCoin(this.configService.get('COIN')) === 'bch') {
++                        // closed can be a block, so each share is still checked.
++                        // All other lines are skipped.
++                        if (StratumV1Client.isSubmitLine(m)) {
 +                            try {
 +                                await this.handleMessage(m);
 +                            } catch (e) {
 +                                console.error(e);
 +                            }
-+                            continue;
 +                        }
-                         break;
++                        continue;
                      }
                      try {
-@@ -237,6 +252,26 @@ export class StratumV1Client {
+                         await this.handleMessage(m);
+@@ -114,6 +134,27 @@ export class StratumV1Client {
+         });
+     }
+ 
++    // SUBMIT_BLOCK gives the answer of the node as a string. When the RPC
++    // call failed, it gives the error object, and the block is sent again:
++    // a timeout, no connection, a node that is not ready (code -28). One
++    // error is an answer: the node could not decode the block (code -22).
++    private static blockGotNoAnswer(result: unknown): boolean {
++        if (result == null || typeof result !== 'object') {
++            return false;
++        }
++        // The JSON-RPC error of the node, from an HTTP error status or as it is.
++        const rpcError = (result as any).response?.data?.error ?? result;
++        return rpcError?.code !== -22;
++    }
++
++    private static isSubmitLine(line: string): boolean {
++        try {
++            return JSON.parse(line)?.method === eRequestMethod.SUBMIT;
++        } catch (e) {
++            return false;
++        }
++    }
++
+     private getRandomHexString() {
+         const randomBytes = crypto.randomBytes(EXTRANONCE1_SIZE_BYTES);
+         return randomBytes.toString('hex');
+@@ -237,6 +278,26 @@ export class StratumV1Client {
                  const errors = await validate(authorizationMessage, validatorOptions);
  
                  if (errors.length === 0) {
@@ -928,7 +1357,7 @@ index 541fe96..1eca2db 100644
                      this.clientAuthorization = authorizationMessage;
                      if (this.clientSuggestedDifficulty == null && this.clientAuthorization.startingDiff != null && this.clientAuthorization.startingDiff > this.sessionDifficulty) {
                          this.sessionDifficulty = this.clientAuthorization.startingDiff;
-@@ -555,42 +590,81 @@ export class StratumV1Client {
+@@ -555,75 +616,137 @@ export class StratumV1Client {
              submission.extraNonce2,
              timestamp
          );
@@ -953,7 +1382,8 @@ index 541fe96..1eca2db 100644
 +            const result = await this.bitcoinRpcService.SUBMIT_BLOCK(blockHex);
 +            return { updatedJobBlock, blockHex, result };
 +        };
-+        const recordFoundBlock = async ({ updatedJobBlock, blockHex, result }: Awaited<ReturnType<typeof sendBlockToNode>>) => {
++        type FoundBlock = Awaited<ReturnType<typeof sendBlockToNode>>;
++        const saveBlockRecord = async ({ blockHex }: FoundBlock) => {
 +            await this.blocksService.save({
 +                height: jobTemplate.blockData.height,
 +                minerAddress: this.clientAuthorization.address,
@@ -961,7 +1391,8 @@ index 541fe96..1eca2db 100644
 +                sessionId: this.extraNonceAndSessionId,
 +                blockData: blockHex
 +            });
-+
++        };
++        const notifyBlockFound = async ({ updatedJobBlock, result }: FoundBlock) => {
 +            await this.notificationService.notifySubscribersBlockFound(this.clientAuthorization.address, jobTemplate.blockData.height, updatedJobBlock, result);
 +            //success
 +            if (result == null) {
@@ -977,23 +1408,30 @@ index 541fe96..1eca2db 100644
 +            this.submittedBlockHashes.add(headerHash);
 +            try {
 +                const found = await sendBlockToNode();
-+                // The reply to the miner does not wait for the new attempts or the block record.
++                // The reply to the miner does not wait for the block record, the
++                // new attempts or the notification. A step that fails or does
++                // not end does not stop the other steps.
++                const alone = (step: Promise<void>) => step.catch(e => console.error('Error in the block record', e));
++                alone(saveBlockRecord(found));
 +                (async () => {
-+                    // SUBMIT_BLOCK gives the answer of the node as a string. When the
-+                    // RPC call failed (timeout, no connection, node not ready), it
-+                    // gives the error object. Only then is the block sent again;
-+                    // a node that already has the block answers "duplicate".
 +                    const delays = StratumV1Client.blockSubmitRetryDelays;
-+                    for (let attempt = 0; attempt < delays.length && found.result != null && typeof found.result === 'object'; attempt++) {
++                    if (StratumV1Client.blockGotNoAnswer(found.result)) {
++                        // Printed at once: the log has the block if the pool stops before the last attempt.
++                        console.error('The node gave no answer to the block. The pool sends it again. To send it by hand, use submitblock with:');
++                        console.error(found.blockHex);
++                    }
++                    for (let attempt = 0; attempt < delays.length && StratumV1Client.blockGotNoAnswer(found.result); attempt++) {
 +                        console.error(`The node gave no answer to the block. Attempt ${attempt + 2} of ${delays.length + 1} in ${delays[attempt]} ms.`);
 +                        await new Promise(resolve => setTimeout(resolve, delays[attempt]));
 +                        found.result = await this.bitcoinRpcService.SUBMIT_BLOCK(found.blockHex);
 +                    }
 +                    if (found.result != null && typeof found.result === 'object') {
-+                        console.error(`The node gave no answer to the block in ${delays.length + 1} attempts. Send it by hand with submitblock:`);
++                        console.error(StratumV1Client.blockGotNoAnswer(found.result)
++                            ? `The node gave no answer to the block in ${delays.length + 1} attempts. Send it by hand with submitblock:`
++                            : 'The node could not decode the block:');
 +                        console.error(found.blockHex);
 +                    }
-+                    await recordFoundBlock(found);
++                    await alone(notifyBlockFound(found));
 +                })().catch(e => console.error('Error after the block submission', e));
 +            } catch (e) {
 +                console.error('Error in the block submission', e);
@@ -1032,10 +1470,161 @@ index 541fe96..1eca2db 100644
 -                    await this.addressSettingsService.resetBestDifficultyAndShares();
 -                }
 +            if (foundBlock && !submitBlockFirst) {
-+                await recordFoundBlock(await sendBlockToNode());
++                const found = await sendBlockToNode();
++                await saveBlockRecord(found);
++                await notifyBlockFound(found);
              }
-             await this.ensureClientEntity();
-             try {
+-            await this.ensureClientEntity();
+-            try {
+-                await this.statistics.addShares(this.entity, this.sessionDifficulty);
+-                const now = new Date();
+-                // only update every minute
+-                if (this.entity.updatedAt == null || now.getTime() - this.entity.updatedAt.getTime() > 1000 * 60) {
+-                    await this.clientService.heartbeat(this.entity.address, this.entity.clientName, this.entity.sessionId, this.hashRate, now);
+-                    this.entity.updatedAt = now;
+-                }
++            const recordShare = async () => {
++                await this.ensureClientEntity();
++                try {
++                    await this.statistics.addShares(this.entity, this.sessionDifficulty);
++                    const now = new Date();
++                    // only update every minute
++                    if (this.entity.updatedAt == null || now.getTime() - this.entity.updatedAt.getTime() > 1000 * 60) {
++                        await this.clientService.heartbeat(this.entity.address, this.entity.clientName, this.entity.sessionId, this.hashRate, now);
++                        this.entity.updatedAt = now;
++                    }
+ 
+-            } catch (e) {
+-                console.log(e);
+-            }
++                } catch (e) {
++                    console.log(e);
++                }
+ 
+-            if (submissionDifficulty > this.entity.bestDifficulty) {
+-                await this.clientService.updateBestDifficultyIfHigher(this.extraNonceAndSessionId, submissionDifficulty);
+-                this.entity.bestDifficulty = submissionDifficulty;
+-                await this.addressSettingsService.updateBestDifficultyIfHigher(this.clientAuthorization.address, submissionDifficulty, this.entity.userAgent);
+-            }
++                if (submissionDifficulty > this.entity.bestDifficulty) {
++                    await this.clientService.updateBestDifficultyIfHigher(this.extraNonceAndSessionId, submissionDifficulty);
++                    this.entity.bestDifficulty = submissionDifficulty;
++                    await this.addressSettingsService.updateBestDifficultyIfHigher(this.clientAuthorization.address, submissionDifficulty, this.entity.userAgent);
++                }
+ 
+ 
+-            const externalShareSubmissionEnabled: boolean = this.configService.get('EXTERNAL_SHARE_SUBMISSION_ENABLED')?.toLowerCase() == 'true';
+-            const minimumDifficulty: number = parseFloat(this.configService.get('MINIMUM_DIFFICULTY')) || 1000000000000.0; // 1T
+-            if (externalShareSubmissionEnabled && submissionDifficulty >= minimumDifficulty) {
+-                // Submit share to API if enabled
+-                this.externalSharesService.submitShare({
+-                    worker: this.clientAuthorization.worker,
+-                    address: this.clientAuthorization.address,
+-                    userAgent: this.clientSubscription.userAgent,
+-                    header: header.toString('hex'),
+-                    externalPoolName: this.configService.get('POOL_IDENTIFIER') || 'Public-Pool'
++                const externalShareSubmissionEnabled: boolean = this.configService.get('EXTERNAL_SHARE_SUBMISSION_ENABLED')?.toLowerCase() == 'true';
++                const minimumDifficulty: number = parseFloat(this.configService.get('MINIMUM_DIFFICULTY')) || 1000000000000.0; // 1T
++                if (externalShareSubmissionEnabled && submissionDifficulty >= minimumDifficulty) {
++                    // Submit share to API if enabled
++                    this.externalSharesService.submitShare({
++                        worker: this.clientAuthorization.worker,
++                        address: this.clientAuthorization.address,
++                        userAgent: this.clientSubscription.userAgent,
++                        header: header.toString('hex'),
++                        externalPoolName: this.configService.get('POOL_IDENTIFIER') || 'Public-Pool'
++                    });
++                }
++            };
++            if (parseCoin(this.configService.get('COIN')) === 'bch') {
++                // Bitcoin Cash: the next line from the miner can be a block, so it
++                // does not wait for this record. An error ends the connection, as upstream.
++                this.shareRecords = this.shareRecords.then(recordShare).catch(async e => {
++                    console.error(e);
++                    await this.socket.end();
+                 });
++            } else {
++                await recordShare();
+             }
+ 
+         } else {
+diff --git a/src/models/block-decision.bch.spec.ts b/src/models/block-decision.bch.spec.ts
+new file mode 100644
+index 0000000..75ec513
+--- /dev/null
++++ b/src/models/block-decision.bch.spec.ts
+@@ -0,0 +1,71 @@
++import * as bitcoinjs from 'bitcoinjs-lib';
++
++import { StratumV1JobsService } from '../services/stratum-v1-jobs.service';
++import { StratumV1Client } from './StratumV1Client';
++
++// The pool decides that a share is a block when the difficulty of the header
++// hash is at least the network difficulty. Both are floating point numbers.
++// These tests show that the decision never misses a block: each hash at or
++// below the exact target of the consensus rules counts as a block.
++describe('the decision that a share is a block', () => {
++
++    // The exact 256-bit target of a compact "bits" value.
++    const targetOf = (bits: number) => BigInt(bits & 0x007fffff) << (8n * BigInt((bits >>> 24) - 3));
++    const networkDifficulty = (bits: number): number => (StratumV1JobsService.prototype as any).calculateNetworkDifficulty.call(null, bits);
++
++    // The pool's own difficulty calculation, for a header with the given hash.
++    function difficultyOfHash(hash: bigint): number {
++        const littleEndian = Buffer.from(hash.toString(16).padStart(64, '0'), 'hex').reverse();
++        jest.spyOn(bitcoinjs.crypto, 'hash256').mockReturnValue(littleEndian);
++        const { submissionDifficulty } = (StratumV1Client.prototype as any).calculateDifficulty.call(StratumV1Client.prototype, Buffer.alloc(80));
++        return submissionDifficulty;
++    }
++    const isBlock = (hash: bigint, bits: number) => difficultyOfHash(hash) >= networkDifficulty(bits);
++
++    afterEach(() => jest.restoreAllMocks());
++
++    const BITS = [
++        ['regtest', 0x207fffff],
++        ['difficulty 1', 0x1d00ffff],
++        ['Bitcoin Cash mainnet, 2026', 0x1802f8d3],
++        ['Bitcoin mainnet, 2026', 0x1701e2a0],
++        ['a mantissa with one bit', 0x18000001],
++        ['the largest mantissa', 0x187fffff],
++        ['a small exponent', 0x04123456],
++    ] as [string, number][];
++
++    it.each(BITS)('counts a hash equal to the target as a block (%s)', (_name, bits) => {
++        expect(isBlock(targetOf(bits), bits)).toBe(true);
++    });
++
++    it.each(BITS)('counts each hash just below the target as a block (%s)', (_name, bits) => {
++        const target = targetOf(bits);
++        // The distances from the target go through every bit position.
++        for (let bit = 0n; bit < 256n; bit++) {
++            for (const distance of [1n << bit, (1n << bit) - 1n, (1n << bit) + 1n, 3n << bit]) {
++                if (distance >= 0n && distance <= target) {
++                    expect([distance, isBlock(target - distance, bits)]).toEqual([distance, true]);
++                }
++            }
++        }
++        expect(isBlock(0n, bits)).toBe(true);
++        expect(isBlock(1n, bits)).toBe(true);
++    });
++
++    it.each(BITS)('counts random hashes below the target as blocks, and hashes well above it as no blocks (%s)', (_name, bits) => {
++        const target = targetOf(bits);
++        let seed = BigInt(bits);
++        const random = () => {
++            // A fixed sequence of 256-bit numbers.
++            seed = BigInt.asUintN(256, seed * 6364136223846793005n + 1442695040888963407n + (seed >> 191n));
++            return seed;
++        };
++        for (let i = 0; i < 2000; i++) {
++            const below = random() % (target + 1n);
++            expect([below, isBlock(below, bits)]).toEqual([below, true]);
++        }
++        // One part in a million above the target: clearly no block.
++        expect(isBlock(target + target / 1000000n + 1n, bits)).toBe(false);
++        expect(isBlock(target * 2n, bits)).toBe(false);
++    });
++});
 diff --git a/src/models/validators/bitcoin-address.validator.spec.ts b/src/models/validators/bitcoin-address.validator.spec.ts
 new file mode 100644
 index 0000000..8ffc1d9
@@ -1107,17 +1696,19 @@ index bd7dac0..76e47ba 100644
  
 diff --git a/src/services/bitcoin-rpc.service.bch.spec.ts b/src/services/bitcoin-rpc.service.bch.spec.ts
 new file mode 100644
-index 0000000..bb49700
+index 0000000..cfefa0a
 --- /dev/null
 +++ b/src/services/bitcoin-rpc.service.bch.spec.ts
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,531 @@
++import axios from 'axios';
++
 +import { CHAIN_CHECKPOINTS } from '../utils/coin';
 +import { BitcoinRpcService } from './bitcoin-rpc.service';
 +
 +function createService(settings: { [key: string]: string }, results: { [method: string]: any }) {
 +    const service: any = new BitcoinRpcService(
 +        { get: (key: string) => settings[key] } as any,
-+        { saveBlock: jest.fn().mockResolvedValue(undefined) } as any
++        { saveBlock: jest.fn().mockResolvedValue(undefined), getBlock: jest.fn().mockResolvedValue(null) } as any
 +    );
 +    const post = jest.fn(async (_url: string, body: any) => ({ data: { result: results[body.method], error: null } }));
 +    service.client = { post };
@@ -1143,9 +1734,10 @@ index 0000000..bb49700
 +    });
 +
 +    it('asks a Bitcoin Cash node for a template without the SegWit rule', async () => {
-+        const { service, post } = createService({ COIN: 'bch' }, { getblocktemplate: { transactions: [] } });
++        const { service, post } = createService({ COIN: 'bch', NETWORK: 'regtest' }, { getmininginfo: { blocks: 1, chain: 'regtest' }, getblocktemplate: { transactions: [] } });
 +        await service.loadBlockTemplate(1);
-+        expect(post.mock.calls[0][1].params).toEqual([{ mode: 'template', capabilities: ['serverlist', 'proposal'] }]);
++        expect(post.mock.calls.map(call => call[1].method)).toEqual(['getmininginfo', 'getblocktemplate']);
++        expect(post.mock.calls[1][1].params).toEqual([{ mode: 'template', capabilities: ['serverlist', 'proposal'] }]);
 +    });
 +
 +    const ANOTHER_CHAIN_HASH = '00000000000000000000000000000000000000000000000000000000deadbeef'; // for example Bitcoin SV or eCash
@@ -1224,6 +1816,8 @@ index 0000000..bb49700
 +        ['mainnet', 'test'],
 +        ['mainnet', 'regtest'],
 +        ['testnet', 'main'],
++        ['testnet', 'signet'],
++        ['testnet', 'something'],
 +        ['regtest', 'main'],
 +    ])('stops when NETWORK=%s and the node is on the chain %s', async (network, chain) => {
 +        const { service } = createService({ COIN: 'bch', NETWORK: network }, { getmininginfo: { blocks: 981207, chain }, getblockhash: CHAIN_CHECKPOINTS.bch.hash });
@@ -1243,6 +1837,337 @@ index 0000000..bb49700
 +        expect(post.mock.calls.map(call => call[1].method)).toEqual(['getmininginfo']);
 +        expect(exit).not.toHaveBeenCalled();
 +        expect(blocks.length).toEqual(1);
++    });
++
++    it.each([
++        ['no chain name', { blocks: 981207 }],
++        ['an empty chain name', { blocks: 981207, chain: '' }],
++        ['a chain name that is not text', { blocks: 981207, chain: 5 }],
++        ['no block count', { chain: 'main' }],
++        ['a block count that is not a number', { blocks: '981207', chain: 'main' }],
++        ['an empty answer', {}],
++    ])('does not stop and sends no work when getmininginfo gives %s, then checks again', async (_name, answer) => {
++        const results: any = { getmininginfo: answer, getblockhash: CHAIN_CHECKPOINTS.bch.hash };
++        const { service, post } = createService({ COIN: 'bch', NETWORK: 'mainnet' }, results);
++        const blocks = watchNewBlocks(service);
++        await service.pollMiningInfo();
++        expect(exit).not.toHaveBeenCalled();
++        expect(blocks.length).toEqual(0);
++        expect(post.mock.calls.map(call => call[1].method)).toEqual(['getmininginfo']);
++
++        results.getmininginfo = { blocks: 981207, chain: 'main' };
++        await service.pollMiningInfo();
++        expect(exit).not.toHaveBeenCalled();
++        expect(blocks.length).toEqual(1);
++    });
++
++    it.each([
++        ['nothing', undefined],
++        ['null', null],
++        ['an empty text', ''],
++        ['a short text', '0000000000000000029e471c41818d24'],
++        ['a text that is not hexadecimal', 'z'.repeat(64)],
++        ['a number', 0],
++        ['an object', { hash: CHAIN_CHECKPOINTS.bch.hash }],
++    ])('does not stop and sends no work when getblockhash gives %s, then checks again', async (_name, answer) => {
++        const results: any = { getmininginfo: { blocks: 981207, chain: 'main' }, getblockhash: answer };
++        const { service } = createService({ COIN: 'bch', NETWORK: 'mainnet' }, results);
++        const blocks = watchNewBlocks(service);
++        await service.pollMiningInfo();
++        expect(exit).not.toHaveBeenCalled();
++        expect(blocks.length).toEqual(0);
++        expect((console.error as jest.Mock).mock.calls.filter(call => `${call[0]}`.includes('Could not verify')).length).toEqual(1);
++
++        results.getblockhash = CHAIN_CHECKPOINTS.bch.hash;
++        await service.pollMiningInfo();
++        expect(exit).not.toHaveBeenCalled();
++        expect(blocks.length).toEqual(1);
++    });
++
++    describe('after the first check passed', () => {
++
++        async function verifiedService(settings: { [key: string]: string }, miningInfo: any) {
++            const results: any = { getmininginfo: miningInfo, getblockhash: CHAIN_CHECKPOINTS.bch.hash };
++            const created = createService({ COIN: 'bch', ...settings }, results);
++            const blocks = watchNewBlocks(created.service);
++            await created.service.pollMiningInfo();
++            expect(blocks.length).toEqual(1);
++            created.post.mockClear();
++            return { ...created, results, blocks };
++        }
++        const methods = (post: jest.Mock) => post.mock.calls.map(call => call[1].method);
++
++        it('checks the checkpoint again for each new block count, and not between', async () => {
++            const { service, post, results, blocks } = await verifiedService({ NETWORK: 'mainnet' }, { blocks: 981207, chain: 'main' });
++            await service.pollMiningInfo();
++            await service.pollMiningInfo();
++            expect(methods(post)).toEqual(['getmininginfo', 'getmininginfo']);
++
++            results.getmininginfo = { blocks: 981208, chain: 'main' };
++            await service.pollMiningInfo();
++            await service.pollMiningInfo();
++            expect(methods(post)).toEqual(['getmininginfo', 'getmininginfo', 'getmininginfo', 'getblockhash', 'getmininginfo']);
++            expect(blocks.map(block => block.blocks)).toEqual([981207, 981208]);
++            expect(exit).not.toHaveBeenCalled();
++        });
++
++        it('stops, and sends no new work, when the node behind the address now follows another chain', async () => {
++            const { service, results, blocks } = await verifiedService({ NETWORK: 'mainnet' }, { blocks: 981207, chain: 'main' });
++            // For example a Bitcoin node that took the place of the Bitcoin Cash node.
++            results.getmininginfo = { blocks: 927000, chain: 'main' };
++            results.getblockhash = CHAIN_CHECKPOINTS.btc.hash;
++            await service.pollMiningInfo();
++            expect(exit).toHaveBeenCalledTimes(1);
++
++            results.getmininginfo = { blocks: 990000, chain: 'main' };
++            await service.pollMiningInfo();
++            expect(exit).toHaveBeenCalledTimes(2);
++            expect(blocks.length).toEqual(1);
++        });
++
++        it('stops, and sends no new work, when the node now reports another network', async () => {
++            const { service, results, blocks } = await verifiedService({ NETWORK: 'mainnet' }, { blocks: 981207, chain: 'main' });
++            // The same block count, so only the chain name shows the change.
++            results.getmininginfo = { blocks: 981207, chain: 'test' };
++            await service.pollMiningInfo();
++            expect(exit).toHaveBeenCalledTimes(1);
++
++            results.getmininginfo = { blocks: 981300, chain: 'test' };
++            await service.pollMiningInfo();
++            expect(exit).toHaveBeenCalledTimes(2);
++            expect(blocks.length).toEqual(1);
++        });
++
++        it('holds new work back while the new check cannot be made, and does not stop', async () => {
++            const { service, post, results, blocks } = await verifiedService({ NETWORK: 'mainnet' }, { blocks: 981207, chain: 'main' });
++            results.getmininginfo = { blocks: 981208, chain: 'main' };
++            let fail = true;
++            post.mockImplementation(async (_url: string, body: any) => {
++                if (body.method === 'getblockhash' && fail) {
++                    throw new Error('timeout of 10000ms exceeded');
++                }
++                return { data: { result: results[body.method], error: null } };
++            });
++            await service.pollMiningInfo();
++            expect(blocks.length).toEqual(1);
++            expect(exit).not.toHaveBeenCalled();
++
++            fail = false;
++            await service.pollMiningInfo();
++            expect(blocks.map(block => block.blocks)).toEqual([981207, 981208]);
++        });
++
++        it('goes on as upstream when the node gives no answer to getmininginfo', async () => {
++            const { service, post, blocks } = await verifiedService({ NETWORK: 'mainnet' }, { blocks: 981207, chain: 'main' });
++            post.mockRejectedValue(new Error('timeout of 10000ms exceeded'));
++            await service.pollMiningInfo();
++            expect(methods(post)).toEqual(['getmininginfo']);
++            expect(blocks.length).toEqual(1);
++            expect(exit).not.toHaveBeenCalled();
++        });
++
++        it.each([
++            ['gives no chain name', { blocks: 981208 }],
++            ['gives no block count', { chain: 'main' }],
++            ['gives an error', new Error('timeout of 10000ms exceeded')],
++        ])('sends no new work and takes no template when getmininginfo %s', async (_name, answer) => {
++            const { service, post, results, blocks } = await verifiedService({ NETWORK: 'mainnet' }, { blocks: 981207, chain: 'main' });
++            results.getblocktemplate = { transactions: [] };
++            await service.loadBlockTemplate(981207);
++            // The node was asked again before the template. The same block count: no new checkpoint call.
++            expect(methods(post)).toEqual(['getmininginfo', 'getblocktemplate']);
++            post.mockClear();
++
++            post.mockImplementation(async (_url: string, body: any) => {
++                if (body.method === 'getmininginfo' && answer instanceof Error) {
++                    throw answer;
++                }
++                return { data: { result: body.method === 'getmininginfo' ? answer : results[body.method], error: null } };
++            });
++            // With no poll since the node changed: the pool asks the node itself before a template.
++            await expect(service.loadBlockTemplate(981207)).rejects.toThrow('not verified');
++            await expect(service.getBlockTemplate(981207)).rejects.toThrow('Error getblocktemplate');
++            await service.pollMiningInfo();
++            expect(exit).not.toHaveBeenCalled();
++            expect(blocks.length).toEqual(1);
++            expect(methods(post)).toEqual(['getmininginfo', 'getmininginfo', 'getmininginfo']);
++        });
++
++        it('stops, and takes no template, when the node changed to another chain and no poll saw it', async () => {
++            const { service, post, results } = await verifiedService({ NETWORK: 'mainnet' }, { blocks: 981207, chain: 'main' });
++            results.getblocktemplate = { transactions: [] };
++            results.getmininginfo = { blocks: 927000, chain: 'main' };
++            results.getblockhash = CHAIN_CHECKPOINTS.btc.hash;
++            await expect(service.loadBlockTemplate(927000)).rejects.toThrow('not verified');
++            expect(exit).toHaveBeenCalledWith(1);
++            expect(methods(post)).toEqual(['getmininginfo', 'getblockhash']);
++        });
++
++        it('takes no template while the checkpoint call for a new block count is not answered', async () => {
++            const { service, post, results } = await verifiedService({ NETWORK: 'mainnet' }, { blocks: 981207, chain: 'main' });
++            results.getblocktemplate = { transactions: [] };
++            results.getmininginfo = { blocks: 981208, chain: 'main' };
++            const waiting: ((value: any) => void)[] = [];
++            post.mockImplementation((_url: string, body: any) => body.method === 'getblockhash'
++                ? new Promise(resolve => { waiting.push(resolve); })
++                : Promise.resolve({ data: { result: results[body.method], error: null } }));
++            // A poll waits for the checkpoint. A template request in this time waits too.
++            const poll = service.pollMiningInfo();
++            const template = service.loadBlockTemplate(981208);
++            await new Promise(resolve => setImmediate(resolve));
++            expect(waiting.length).toEqual(2);
++            expect(methods(post)).not.toContain('getblocktemplate');
++
++            waiting.forEach(answer => answer({ data: { result: CHAIN_CHECKPOINTS.bch.hash, error: null } }));
++            await poll;
++            await expect(template).resolves.toEqual({ transactions: [] });
++        });
++
++        it('takes no template while the new check cannot be made, and takes one again after it passed', async () => {
++            const { service, post, results } = await verifiedService({ NETWORK: 'mainnet' }, { blocks: 981207, chain: 'main' });
++            results.getblocktemplate = { transactions: [] };
++            results.getmininginfo = { blocks: 981208, chain: 'main' };
++            results.getblockhash = undefined;
++            await service.pollMiningInfo();
++            await expect(service.loadBlockTemplate(981208)).rejects.toThrow('not verified');
++            expect(methods(post)).not.toContain('getblocktemplate');
++
++            results.getblockhash = CHAIN_CHECKPOINTS.bch.hash;
++            await expect(service.loadBlockTemplate(981208)).resolves.toEqual({ transactions: [] });
++        });
++
++        it('makes no checkpoint call on a test network, and still stops when the network changes', async () => {
++            const { service, post, results, blocks } = await verifiedService({ NETWORK: 'regtest' }, { blocks: 113, chain: 'regtest' });
++            results.getmininginfo = { blocks: 114, chain: 'regtest' };
++            await service.pollMiningInfo();
++            expect(methods(post)).toEqual(['getmininginfo']);
++            expect(blocks.length).toEqual(2);
++
++            results.getmininginfo = { blocks: 981207, chain: 'main' };
++            await service.pollMiningInfo();
++            expect(exit).toHaveBeenCalledTimes(1);
++            expect(blocks.length).toEqual(2);
++        });
++    });
++
++    it('with COIN not set, makes no check when the block count or the chain name changes', async () => {
++        const results: any = { getmininginfo: { blocks: 981207, chain: 'main' } };
++        const { service, post } = createService({ NETWORK: 'mainnet' }, results);
++        const blocks = watchNewBlocks(service);
++        await service.pollMiningInfo();
++        results.getmininginfo = { blocks: 981208, chain: 'test' };
++        await service.pollMiningInfo();
++        results.getmininginfo = { blocks: 981209 };
++        await service.pollMiningInfo();
++        expect(post.mock.calls.map(call => call[1].method)).toEqual(['getmininginfo', 'getmininginfo', 'getmininginfo']);
++        expect(exit).not.toHaveBeenCalled();
++        expect(blocks.length).toEqual(3);
++    });
++
++    it('takes no template from a node that gives no answer to the check', async () => {
++        const { service, post } = createService({ COIN: 'bch', NETWORK: 'mainnet' }, { getblocktemplate: { transactions: [] } });
++        await expect(service.loadBlockTemplate(1)).rejects.toThrow('not verified');
++        expect(post.mock.calls.map(call => call[1].method)).toEqual(['getmininginfo']);
++    });
++
++    it('checks the node, then takes the template, with no poll before', async () => {
++        const { service, post } = createService({ COIN: 'bch', NETWORK: 'mainnet' }, { getmininginfo: { blocks: 981207, chain: 'main' }, getblockhash: CHAIN_CHECKPOINTS.bch.hash, getblocktemplate: { transactions: [] } });
++        await expect(service.loadBlockTemplate(981207)).resolves.toEqual({ transactions: [] });
++        expect(post.mock.calls.map(call => call[1].method)).toEqual(['getmininginfo', 'getblockhash', 'getblocktemplate']);
++    });
++
++    it('with COIN not set, takes a template with no check, as upstream', async () => {
++        const { service, post } = createService({ NETWORK: 'mainnet' }, { getblocktemplate: { transactions: [] } });
++        await expect(service.loadBlockTemplate(1)).resolves.toEqual({ transactions: [] });
++        expect(post.mock.calls.map(call => call[1].method)).toEqual(['getblocktemplate']);
++    });
++
++    describe('SUBMIT_BLOCK', () => {
++
++        const BLOCK = '00'.repeat(81);
++        const answerWith = (data: any) => {
++            const created = createService({ COIN: 'bch', NETWORK: 'mainnet' }, {});
++            created.post.mockResolvedValue({ data } as any);
++            return created;
++        };
++
++        it('sends the block to the node, and gives SUCCESS! for the empty answer of an accepted block', async () => {
++            const { service, post } = answerWith({ result: null, error: null, id: 1 });
++            expect(await service.SUBMIT_BLOCK(BLOCK)).toEqual('SUCCESS!');
++            expect(post.mock.calls.map(call => [call[1].method, call[1].params])).toEqual([['submitblock', [BLOCK]]]);
++        });
++
++        it.each(['duplicate', 'inconclusive', 'high-hash'])('gives the answer %s of the node as text', async (answer) => {
++            const { service } = answerWith({ result: answer, error: null, id: 1 });
++            expect(await service.SUBMIT_BLOCK(BLOCK)).toEqual(answer);
++        });
++
++        // The pool sends a Bitcoin Cash block again only when it gets an error object, not text.
++        it('gives the error object, not text, when the call fails', async () => {
++            const { service, post } = answerWith(null);
++            const error = Object.assign(new Error('timeout of 10000ms exceeded'), { code: 'ECONNABORTED' });
++            post.mockRejectedValue(error);
++            expect(await service.SUBMIT_BLOCK(BLOCK)).toBe(error);
++        });
++
++        it('gives the JSON-RPC error object, not text, when the node answers with an error', async () => {
++            const { service } = answerWith({ result: null, error: { code: -28, message: 'Loading block index...' }, id: 1 });
++            expect(await service.SUBMIT_BLOCK(BLOCK)).toEqual({ code: -28, message: 'Loading block index...' });
++        });
++
++        it.each([
++            ['a web page', '<html><body>502 Bad Gateway</body></html>'],
++            ['an empty body', ''],
++            ['nothing', undefined],
++            ['null', null],
++            ['JSON with no result', { id: 1 }],
++        ])('gives an error object, not SUCCESS!, when the answer is %s', async (_name, data) => {
++            const { service } = answerWith(data);
++            const answer: any = await service.SUBMIT_BLOCK(BLOCK);
++            expect(typeof answer).toEqual('object');
++            expect(answer.message).toContain('not a JSON-RPC answer');
++        });
++
++        it('with COIN not set, keeps the upstream answers', async () => {
++            const { service, post } = createService({ NETWORK: 'mainnet' }, {});
++            post.mockResolvedValue({ data: { id: 1 } } as any);
++            expect(await service.SUBMIT_BLOCK(BLOCK)).toEqual('SUCCESS!');
++            post.mockResolvedValue({ data: { result: 'duplicate', error: null } } as any);
++            expect(await service.SUBMIT_BLOCK(BLOCK)).toEqual('duplicate');
++        });
++    });
++
++    describe('the time limit of an RPC call', () => {
++
++        beforeEach(() => jest.useFakeTimers());
++        afterEach(() => {
++            jest.clearAllTimers();
++            jest.useRealTimers();
++        });
++
++        async function timeoutFor(settings: { [key: string]: string }) {
++            const create = jest.spyOn(axios, 'create').mockReturnValue({ post: jest.fn().mockResolvedValue({ data: { result: null, error: null } }) } as any);
++            const service: any = new BitcoinRpcService({ get: (key: string) => settings[key] } as any, {} as any);
++            await service.onModuleInit();
++            return (create.mock.calls[0][0] as any).timeout;
++        }
++        const BASE = { BITCOIN_RPC_URL: 'http://127.0.0.1', BITCOIN_RPC_PORT: '8332', NETWORK: 'mainnet' };
++
++        it.each([undefined, '', '0', '-5', 'abc'])('is 10 seconds on Bitcoin Cash when BITCOIN_RPC_TIMEOUT is %s', async (value) => {
++            expect(await timeoutFor({ ...BASE, COIN: 'bch', BITCOIN_RPC_TIMEOUT: value })).toEqual(10000);
++        });
++
++        it('is the BITCOIN_RPC_TIMEOUT setting when that is a positive number', async () => {
++            expect(await timeoutFor({ ...BASE, COIN: 'bch', BITCOIN_RPC_TIMEOUT: '2500' })).toEqual(2500);
++        });
++
++        it('with COIN not set, is what upstream takes from the setting', async () => {
++            expect(await timeoutFor({ ...BASE, BITCOIN_RPC_TIMEOUT: '2500' })).toEqual(2500);
++            jest.restoreAllMocks();
++            jest.spyOn(console, 'error').mockImplementation(() => undefined);
++            jest.spyOn(console, 'log').mockImplementation(() => undefined);
++            expect(await timeoutFor({ ...BASE })).toBeNaN();
++        });
 +    });
 +
 +    describe('with ZMQ, where a poll comes with a new block only', () => {
@@ -1276,6 +2201,27 @@ index 0000000..bb49700
 +            expect(post.mock.calls.filter(call => call[1].method === 'getmininginfo').length).toEqual(3);
 +        });
 +
++        it('checks again after 5 seconds when the node gives no answer after the first check passed', async () => {
++            const results: any = { getmininginfo: { blocks: 981207, chain: 'main' }, getblockhash: CHAIN_CHECKPOINTS.bch.hash };
++            const { service, post } = createService({ COIN: 'bch', NETWORK: 'mainnet', BITCOIN_ZMQ_HOST: 'tcp://127.0.0.1:3000' }, results);
++            post.mockImplementation(async (_url: string, body: any) => {
++                if (results[body.method] == null) {
++                    throw new Error('timeout of 10000ms exceeded');
++                }
++                return { data: { result: results[body.method], error: null } };
++            });
++            const blocks = watchNewBlocks(service);
++            await service.pollMiningInfo();
++            expect(blocks.length).toEqual(1);
++
++            // A block message comes, and the node gives no answer. The next message can be far away.
++            results.getmininginfo = null;
++            await service.pollMiningInfo();
++            results.getmininginfo = { blocks: 981208, chain: 'main' };
++            await jest.advanceTimersByTimeAsync(5500);
++            expect(blocks.map(block => block.blocks)).toEqual([981207, 981208]);
++        });
++
 +        it('sets no timer when COIN is not set', async () => {
 +            const { service, post } = createService({ NETWORK: 'mainnet', BITCOIN_ZMQ_HOST: 'tcp://127.0.0.1:3000' }, {});
 +            post.mockRejectedValue(new Error('Loading block index...'));
@@ -1286,10 +2232,10 @@ index 0000000..bb49700
 +    });
 +});
 diff --git a/src/services/bitcoin-rpc.service.ts b/src/services/bitcoin-rpc.service.ts
-index a809d62..cd5891f 100644
+index a809d62..827ed43 100644
 --- a/src/services/bitcoin-rpc.service.ts
 +++ b/src/services/bitcoin-rpc.service.ts
-@@ -8,11 +8,15 @@ import * as zmq from 'zeromq';
+@@ -8,11 +8,17 @@ import * as zmq from 'zeromq';
  import { RpcBlockService } from '../ORM/rpc-block/rpc-block.service';
  import { IBlockTemplate } from '../models/bitcoin-rpc/IBlockTemplate';
  import { IMiningInfo } from '../models/bitcoin-rpc/IMiningInfo';
@@ -1300,52 +2246,84 @@ index a809d62..cd5891f 100644
  
      private blockHeight = 0;
 +    private chainVerified = false;
++    private verifiedChain: string = null;
++    private verifiedHeight: number = null;
 +    private chainWarningTime = 0;
 +    private chainRetry: NodeJS.Timeout = null;
      private client: AxiosInstance;
      private rpcRequestId = 0;
      private _newBlock$: BehaviorSubject<IMiningInfo> = new BehaviorSubject(undefined);
-@@ -87,8 +91,72 @@ export class BitcoinRpcService implements OnModuleInit {
+@@ -29,7 +35,12 @@ export class BitcoinRpcService implements OnModuleInit {
+         let user = this.configService.get('BITCOIN_RPC_USER');
+         let pass = this.configService.get('BITCOIN_RPC_PASSWORD');
+         const port = parseInt(this.configService.get('BITCOIN_RPC_PORT'));
+-        const timeout = parseInt(this.configService.get('BITCOIN_RPC_TIMEOUT'));
++        let timeout = parseInt(this.configService.get('BITCOIN_RPC_TIMEOUT'));
++        if (this.coinIsSet() && !(timeout > 0)) {
++            // With no limit, a call that the node never answers holds a block back for ever.
++            timeout = 10000;
++            console.log('BITCOIN_RPC_TIMEOUT is not set: the limit for an RPC call is 10000 ms');
++        }
+ 
+         const cookiefile = this.configService.get('BITCOIN_RPC_COOKIEFILE');
+ 
+@@ -87,8 +98,89 @@ export class BitcoinRpcService implements OnModuleInit {
          }
      }
  
-+    // When COIN is set, hand out work only after the node is shown to be on
++    // When COIN is set, hand out work only while the node is shown to be on
 +    // the chain and network that the settings name: a block for any other
-+    // chain is lost. Returns true when work can go out. With COIN not set,
++    // chain is lost. Returns true when work can go out. The check runs again
++    // each time the node reports a new chain name or block count, so a node
++    // that is replaced behind BITCOIN_RPC_URL is found. With COIN not set,
 +    // nothing is checked and no extra RPC call is made.
 +    private async verifyChain(miningInfo: IMiningInfo): Promise<boolean> {
-+        if (this.chainVerified || !this.coinIsSet()) {
++        if (!this.coinIsSet()) {
++            return true;
++        }
++        const chain = miningInfo?.chain;
++        const blocks = miningInfo?.blocks;
++        // An answer that is not complete says nothing about the chain: try again.
++        if (typeof chain !== 'string' || chain.length === 0 || !Number.isInteger(blocks) || blocks < 0) {
++            this.warnChainNotVerified('getmininginfo gave no chain name or no block count');
++            return false;
++        }
++        if (this.chainVerified && chain === this.verifiedChain && blocks === this.verifiedHeight) {
 +            return true;
 +        }
 +        const coin = parseCoin(this.configService.get('COIN'));
 +        const network = this.configService.get('NETWORK');
-+        if (!chainMatchesNetwork(miningInfo.chain, network)) {
-+            console.error(`NETWORK is ${network} but the node at BITCOIN_RPC_URL is on the chain "${miningInfo.chain}". Stopping.`);
++        if (!chainMatchesNetwork(chain, network, coin)) {
++            console.error(`NETWORK is ${network} but the node at BITCOIN_RPC_URL is on the chain "${chain}". Stopping.`);
 +            process.exit(1);
 +            return false;
 +        }
-+        if (miningInfo.chain !== 'main') {
-+            this.chainVerified = true;
-+            return true;
-+        }
-+        const checkpoint = CHAIN_CHECKPOINTS[coin];
-+        if (miningInfo.blocks < checkpoint.height) {
-+            this.warnChainNotVerified(`the node is at block ${miningInfo.blocks}, below block ${checkpoint.height}`);
-+            return false;
-+        }
-+        let checkpointHash: string;
-+        try {
-+            checkpointHash = await this.callRpc<string>('getblockhash', [checkpoint.height]);
-+        } catch (e) {
-+            this.warnChainNotVerified(e?.message ?? e);
-+            return false;
-+        }
-+        if (!isExpectedChain(coin, checkpointHash)) {
-+            console.error(`COIN is ${coin} but the node at BITCOIN_RPC_URL follows another chain. Stopping.`);
-+            process.exit(1);
-+            return false;
++        if (chain === 'main') {
++            const checkpoint = CHAIN_CHECKPOINTS[coin];
++            if (blocks < checkpoint.height) {
++                this.warnChainNotVerified(`the node is at block ${blocks}, below block ${checkpoint.height}`);
++                return false;
++            }
++            let checkpointHash: unknown;
++            try {
++                checkpointHash = await this.callRpc<string>('getblockhash', [checkpoint.height]);
++            } catch (e) {
++                this.warnChainNotVerified(e?.message ?? e);
++                return false;
++            }
++            if (typeof checkpointHash !== 'string' || !/^[0-9a-f]{64}$/i.test(checkpointHash)) {
++                this.warnChainNotVerified(`getblockhash gave no block hash for block ${checkpoint.height}`);
++                return false;
++            }
++            if (!isExpectedChain(coin, checkpointHash)) {
++                console.error(`COIN is ${coin} but the node at BITCOIN_RPC_URL follows another chain. Stopping.`);
++                process.exit(1);
++                return false;
++            }
 +        }
 +        this.chainVerified = true;
++        this.verifiedChain = chain;
++        this.verifiedHeight = blocks;
 +        return true;
 +    }
 +
@@ -1364,7 +2342,8 @@ index a809d62..cd5891f 100644
 +
      public async pollMiningInfo() {
          const miningInfo = await this.getMiningInfo();
-+        if (!this.chainVerified && this.coinIsSet() && (miningInfo == null || !(await this.verifyChain(miningInfo)))) {
++        // With no answer from the node there is nothing to check, and no work to send.
++        if (this.coinIsSet() && !(miningInfo != null && await this.verifyChain(miningInfo))) {
 +            if (this.configService.get('BITCOIN_ZMQ_HOST') && this.chainRetry == null) {
 +                // With ZMQ the next poll comes with the next block only.
 +                this.chainRetry = setTimeout(() => {
@@ -1378,10 +2357,19 @@ index a809d62..cd5891f 100644
          if (miningInfo != null && miningInfo.blocks > this.blockHeight) {
              console.log("block height change");
              this._newBlock$.next(miningInfo);
-@@ -145,15 +213,14 @@ export class BitcoinRpcService implements OnModuleInit {
+@@ -145,15 +237,23 @@ export class BitcoinRpcService implements OnModuleInit {
  
      private async loadBlockTemplate(blockHeight: number) {
  
++        if (this.coinIsSet()) {
++            // A template is taken only from a node that passes the chain check
++            // now. An earlier poll says nothing: the node can have changed.
++            const miningInfo = await this.getMiningInfo();
++            if (miningInfo == null || !(await this.verifyChain(miningInfo))) {
++                throw new Error('the chain of the node is not verified');
++            }
++        }
++
 +        // Bitcoin Cash has no SegWit, so its nodes take no 'segwit' rule.
 +        const templateRequest = parseCoin(this.configService.get('COIN')) === 'bch'
 +            ? { mode: 'template', capabilities: ['serverlist', 'proposal'] }
@@ -1400,8 +2388,233 @@ index a809d62..cd5891f 100644
          }
  
  
+@@ -198,6 +298,11 @@ export class BitcoinRpcService implements OnModuleInit {
+             params
+         });
+ 
++        if (this.coinIsSet() && (response.data == null || typeof response.data !== 'object' || !('result' in response.data))) {
++            // For example a web page from a proxy: not an answer of the node.
++            throw new Error(`The answer to ${method} is not a JSON-RPC answer`);
++        }
++
+         if (response.data.error != null) {
+             throw response.data.error;
+         }
+diff --git a/src/services/stratum-v1-jobs.service.bch.spec.ts b/src/services/stratum-v1-jobs.service.bch.spec.ts
+new file mode 100644
+index 0000000..97dcc58
+--- /dev/null
++++ b/src/services/stratum-v1-jobs.service.bch.spec.ts
+@@ -0,0 +1,207 @@
++import { BCH_TEMPLATE } from '../../test/models/BchTemplate';
++import { CHAIN_CHECKPOINTS } from '../utils/coin';
++import { BitcoinRpcService } from './bitcoin-rpc.service';
++import { IJobTemplate, StratumV1JobsService } from './stratum-v1-jobs.service';
++
++// The real RPC service and the real jobs service together. Only the HTTP
++// client of the RPC service and the template cache table are replaced.
++describe('StratumV1JobsService with a node that fails', () => {
++
++    const OTHER_NODE_TEMPLATE = { ...BCH_TEMPLATE, previousblockhash: '00000000000000000000000000000000000000000000000000000000000000aa' };
++    const prevHash = (job: IJobTemplate) => Buffer.from(job.block.prevHash).reverse().toString('hex');
++
++    let exit: jest.SpyInstance;
++
++    beforeEach(() => {
++        jest.useFakeTimers();
++        exit = jest.spyOn(process, 'exit').mockImplementation((() => undefined) as any);
++        jest.spyOn(console, 'error').mockImplementation(() => undefined);
++        jest.spyOn(console, 'log').mockImplementation(() => undefined);
++    });
++
++    afterEach(() => {
++        jest.clearAllTimers();
++        jest.useRealTimers();
++        jest.restoreAllMocks();
++    });
++
++    // answers: what the node gives for each method. An Error is thrown; a function is called.
++    function createPool(settings: { [key: string]: string }, answers: { [method: string]: any }) {
++        const configService: any = { get: (key: string) => settings[key] };
++        const rpcService: any = new BitcoinRpcService(configService, {
++            getBlock: jest.fn().mockResolvedValue(null),
++            saveBlock: jest.fn().mockResolvedValue(undefined),
++        } as any);
++        const post = jest.fn(async (_url: string, body: any) => {
++            const answer = typeof answers[body.method] === 'function' ? answers[body.method]() : answers[body.method];
++            if (answer instanceof Error) {
++                throw answer;
++            }
++            return { data: { result: answer, error: null, id: body.id } };
++        });
++        rpcService.client = { post };
++        const jobsService = new StratumV1JobsService(rpcService, configService);
++        const jobs: IJobTemplate[] = [];
++        const errors: any[] = [];
++        const subscription = jobsService.newMiningJob$.subscribe({ next: job => jobs.push(job), error: e => errors.push(e) });
++        const calls = (method: string) => post.mock.calls.filter(call => call[1].method === method).length;
++        return { rpcService, post, jobs, errors, calls, subscription };
++    }
++
++    const MAINNET = { COIN: 'bch', NETWORK: 'mainnet' };
++    const goodNode = () => ({
++        getmininginfo: { blocks: 981207, chain: 'main' } as any,
++        getblockhash: CHAIN_CHECKPOINTS.bch.hash as any,
++        getblocktemplate: BCH_TEMPLATE as any,
++    });
++
++    it('asks again each second for a template that the node cannot give, and goes on', async () => {
++        let failures = 3;
++        const answers = goodNode();
++        answers.getblocktemplate = () => failures-- > 0 ? new Error('connect ECONNREFUSED') : BCH_TEMPLATE;
++        const { rpcService, jobs, errors, calls, subscription } = createPool(MAINNET, answers);
++
++        await rpcService.pollMiningInfo();
++        await jest.advanceTimersByTimeAsync(500);
++        expect(calls('getblocktemplate')).toEqual(1);
++        expect(jobs.length).toEqual(0);
++        await jest.advanceTimersByTimeAsync(1000);
++        expect(calls('getblocktemplate')).toEqual(2);
++        await jest.advanceTimersByTimeAsync(2000);
++        expect(calls('getblocktemplate')).toEqual(4);
++        expect(jobs.length).toEqual(1);
++        expect(errors).toEqual([]);
++
++        // The stream is alive: the next refresh gives the next template.
++        answers.getblocktemplate = () => OTHER_NODE_TEMPLATE;
++        await jest.advanceTimersByTimeAsync(60000);
++        expect(jobs.length).toEqual(2);
++        expect(errors).toEqual([]);
++        subscription.unsubscribe();
++    });
++
++    it('goes on after a template error in the regular refresh, while a miner is connected', async () => {
++        const answers = goodNode();
++        const { rpcService, jobs, errors, subscription } = createPool(MAINNET, answers);
++        await rpcService.pollMiningInfo();
++        await jest.advanceTimersByTimeAsync(100);
++        expect(jobs.length).toEqual(1);
++
++        // The node stops. The poll gets no answer, and the refresh gets no template.
++        answers.getmininginfo = new Error('connect ECONNREFUSED');
++        answers.getblocktemplate = new Error('connect ECONNREFUSED');
++        await rpcService.pollMiningInfo();
++        await jest.advanceTimersByTimeAsync(130000);
++        expect(errors).toEqual([]);
++        expect(jobs.length).toEqual(1);
++
++        // The node is back.
++        Object.assign(answers, goodNode(), { getblocktemplate: OTHER_NODE_TEMPLATE });
++        await rpcService.pollMiningInfo();
++        await jest.advanceTimersByTimeAsync(1500);
++        expect(errors).toEqual([]);
++        expect(jobs.length).toEqual(2);
++        subscription.unsubscribe();
++    });
++
++    const UNREADABLE_TEMPLATE = { ...BCH_TEMPLATE, transactions: [{ data: 'zz', txid: 'zz', hash: 'zz' }] };
++
++    it('starts again after a template that it cannot read, and goes on', async () => {
++        const answers = goodNode();
++        answers.getblocktemplate = UNREADABLE_TEMPLATE;
++        const { rpcService, jobs, errors, subscription } = createPool(MAINNET, answers);
++        await rpcService.pollMiningInfo();
++        await jest.advanceTimersByTimeAsync(3500);
++        expect(jobs.length).toEqual(0);
++        expect(errors).toEqual([]);
++        expect((console.error as jest.Mock).mock.calls.some(call => `${call[0]}`.includes('Error in the block template'))).toBe(true);
++
++        answers.getblocktemplate = BCH_TEMPLATE;
++        await jest.advanceTimersByTimeAsync(1500);
++        expect(jobs.length).toEqual(1);
++        expect(errors).toEqual([]);
++        subscription.unsubscribe();
++    });
++
++    it('with COIN not set, lets a template that it cannot read end the stream, as upstream does', async () => {
++        const answers = goodNode();
++        answers.getblocktemplate = UNREADABLE_TEMPLATE;
++        const { rpcService, jobs, errors, subscription } = createPool({ NETWORK: 'mainnet' }, answers);
++        await rpcService.pollMiningInfo();
++        await jest.advanceTimersByTimeAsync(5000);
++        expect(jobs.length).toEqual(0);
++        expect(errors.length).toEqual(1);
++        subscription.unsubscribe();
++    });
++
++    it('with COIN not set, lets a template error end the stream, as upstream does', async () => {
++        const answers = goodNode();
++        answers.getblocktemplate = new Error('connect ECONNREFUSED');
++        const { rpcService, jobs, errors, calls, subscription } = createPool({ NETWORK: 'mainnet' }, answers);
++
++        await rpcService.pollMiningInfo();
++        await jest.advanceTimersByTimeAsync(5000);
++        expect(calls('getblocktemplate')).toEqual(1);
++        expect(jobs.length).toEqual(0);
++        expect(errors.map(e => e.message)).toEqual(['Error getblocktemplate']);
++        subscription.unsubscribe();
++    });
++
++    it.each([
++        ['cannot give the checkpoint block', { getmininginfo: { blocks: 990000, chain: 'main' }, getblockhash: new Error('timeout of 10000ms exceeded') }, true],
++        ['gives a block count and no chain name', { getmininginfo: { blocks: 990000 } }, true],
++        ['gives no answer to getmininginfo', { getmininginfo: new Error('timeout of 10000ms exceeded') }, true],
++        // As with ZMQ, where no poll comes before the next block.
++        ['cannot give the checkpoint block, with no poll', { getmininginfo: { blocks: 990000, chain: 'main' }, getblockhash: new Error('timeout of 10000ms exceeded') }, false],
++        ['gives a block count and no chain name, with no poll', { getmininginfo: { blocks: 990000 } }, false],
++        ['gives no answer to getmininginfo, with no poll', { getmininginfo: new Error('timeout of 10000ms exceeded') }, false],
++    ])('after the first check passed, sends no work from a node that %s', async (_name, change, withPoll) => {
++        const answers = goodNode();
++        const { rpcService, jobs, errors, calls, subscription } = createPool(MAINNET, answers);
++        await rpcService.pollMiningInfo();
++        await jest.advanceTimersByTimeAsync(100);
++        expect(jobs.length).toEqual(1);
++        expect(prevHash(jobs[0])).toEqual(BCH_TEMPLATE.previousblockhash);
++
++        // Another node now answers at the address. It gives templates, but it cannot be checked.
++        Object.assign(answers, change, { getblocktemplate: OTHER_NODE_TEMPLATE });
++        const templateCalls = calls('getblocktemplate');
++        if (withPoll) {
++            await rpcService.pollMiningInfo();
++        }
++        // More than two regular refreshes.
++        await jest.advanceTimersByTimeAsync(130000);
++        expect(calls('getblocktemplate')).toEqual(templateCalls);
++        expect(jobs.length).toEqual(1);
++        expect(errors).toEqual([]);
++        expect(exit).not.toHaveBeenCalled();
++
++        // The node can be checked again: work goes out again.
++        Object.assign(answers, goodNode(), { getblocktemplate: OTHER_NODE_TEMPLATE });
++        if (withPoll) {
++            await rpcService.pollMiningInfo();
++        }
++        await jest.advanceTimersByTimeAsync(1500);
++        expect(jobs.length).toEqual(2);
++        expect(prevHash(jobs[1])).toEqual(OTHER_NODE_TEMPLATE.previousblockhash);
++        subscription.unsubscribe();
++    });
++
++    it('after the first check passed, stops and sends no work from a node on another chain', async () => {
++        const answers = goodNode();
++        const { rpcService, jobs, calls, subscription } = createPool(MAINNET, answers);
++        await rpcService.pollMiningInfo();
++        await jest.advanceTimersByTimeAsync(100);
++        expect(jobs.length).toEqual(1);
++
++        Object.assign(answers, { getmininginfo: { blocks: 927000, chain: 'main' }, getblockhash: CHAIN_CHECKPOINTS.btc.hash, getblocktemplate: OTHER_NODE_TEMPLATE });
++        const templateCalls = calls('getblocktemplate');
++        await rpcService.pollMiningInfo();
++        expect(exit).toHaveBeenCalledWith(1);
++        // In the test the process goes on, so that the test can look: still no work.
++        await jest.advanceTimersByTimeAsync(130000);
++        expect(calls('getblocktemplate')).toEqual(templateCalls);
++        expect(jobs.length).toEqual(1);
++        subscription.unsubscribe();
++    });
++});
 diff --git a/src/services/stratum-v1-jobs.service.ts b/src/services/stratum-v1-jobs.service.ts
-index b94edbf..9a3322f 100644
+index b94edbf..e611c4e 100644
 --- a/src/services/stratum-v1-jobs.service.ts
 +++ b/src/services/stratum-v1-jobs.service.ts
 @@ -1,10 +1,12 @@
@@ -1411,14 +2624,25 @@ index b94edbf..9a3322f 100644
  import * as bitcoinjs from 'bitcoinjs-lib';
  import * as merkle from 'merkle-lib';
  import * as merkleProof from 'merkle-lib/proof';
- import { combineLatest, delay, filter, from, interval, map, Observable, shareReplay, startWith, switchMap, tap } from 'rxjs';
+-import { combineLatest, delay, filter, from, interval, map, Observable, shareReplay, startWith, switchMap, tap } from 'rxjs';
++import { combineLatest, delay, filter, from, interval, map, Observable, retry, shareReplay, startWith, switchMap, tap, timer } from 'rxjs';
  
  import { MiningJob } from '../models/MiningJob';
 +import { parseCoin } from '../utils/coin';
  import { BitcoinRpcService } from './bitcoin-rpc.service';
  
  export interface IJobTemplate {
-@@ -39,9 +41,13 @@ export class StratumV1JobsService {
+@@ -26,6 +28,9 @@ export class StratumV1JobsService {
+ 
+     public newMiningJob$: Observable<IJobTemplate>;
+ 
++    // The wait, in milliseconds, before the pool starts again after a template error (COIN set).
++    private static templateRetryDelay = 1000;
++
+     public latestJobId: number = 1;
+     public latestJobTemplateId: number = 1;
+ 
+@@ -39,9 +44,28 @@ export class StratumV1JobsService {
      private lastWorkSignature: string;
  
      constructor(
@@ -1430,10 +2654,25 @@ index b94edbf..9a3322f 100644
 +        // Bitcoin Cash has no SegWit, so its templates get no witness data.
 +        const segwit = parseCoin(this.configService?.get('COIN')) !== 'bch';
 +
++        // With COIN set, the pool starts again, after a short wait, when the node
++        // cannot give a template or gives one that the pool cannot read.
++        // Upstream lets the error end the pool, and with it a block that waits
++        // for a new attempt. With COIN not set, nothing changes.
++        const coinSetting = this.configService?.get('COIN');
++        const startAgain = coinSetting != null && `${coinSetting}`.trim() !== '';
++        const startAgainAfterError = <T>(source: Observable<T>): Observable<T> => startAgain
++            ? source.pipe(retry({
++                delay: (error) => {
++                    console.error('Error in the block template:', error?.message ?? error);
++                    return timer(StratumV1JobsService.templateRetryDelay);
++                }
++            }))
++            : source;
++
          const refreshInterval$ = this.delay > 0
              ? interval(60000).pipe(delay(this.delay), startWith(-1))
              : interval(60000).pipe(startWith(-1));
-@@ -103,7 +109,9 @@ export class StratumV1JobsService {
+@@ -103,7 +127,9 @@ export class StratumV1JobsService {
                  const tempCoinbaseTx = new bitcoinjs.Transaction();
                  tempCoinbaseTx.version = 2;
                  tempCoinbaseTx.addInput(Buffer.alloc(32, 0), 0xffffffff, 0xffffffff);
@@ -1444,7 +2683,7 @@ index b94edbf..9a3322f 100644
                  transactions.unshift(tempCoinbaseTx);
  
                  const transactionBuffers = transactions.map(tx => tx.getHash(false));
-@@ -121,7 +129,9 @@ export class StratumV1JobsService {
+@@ -121,7 +147,9 @@ export class StratumV1JobsService {
                  block.timestamp = timestamp;
  
                  block.transactions = transactions;
@@ -1455,6 +2694,14 @@ index b94edbf..9a3322f 100644
  
                  const id = this.getNextTemplateId();
                  this.latestJobTemplateId++;
+@@ -159,6 +187,7 @@ export class StratumV1JobsService {
+                 }
+                 this.blocks[data.blockData.id] = data;
+             }),
++            startAgainAfterError,
+             shareReplay({ refCount: true, bufferSize: 1 })
+         )
+     }
 diff --git a/src/services/telegram.service.ts b/src/services/telegram.service.ts
 index 499a630..c060b65 100644
 --- a/src/services/telegram.service.ts
@@ -1487,10 +2734,10 @@ index 499a630..c060b65 100644
              return;
 diff --git a/src/utils/coin.spec.ts b/src/utils/coin.spec.ts
 new file mode 100644
-index 0000000..67a99e7
+index 0000000..38efbdb
 --- /dev/null
 +++ b/src/utils/coin.spec.ts
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,273 @@
 +import * as bitcoinjs from 'bitcoinjs-lib';
 +
 +import { canonicalPayoutAddress, chainMatchesNetwork, CHAIN_CHECKPOINTS, checkCoinConfiguration, decodeBchAddress, isExpectedChain, isValidPayoutAddress, parseCoin } from './coin';
@@ -1684,6 +2931,13 @@ index 0000000..67a99e7
 +            expect(checkCoinConfiguration({ COIN: 'bch', NETWORK: 'mainnet', DEV_FEE_ADDRESS: 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq' })).toContain('DEV_FEE_ADDRESS');
 +            expect(checkCoinConfiguration({ COIN: 'bch', NETWORK: 'testnet', DEV_FEE_ADDRESS: CASH_P2PKH })).toContain('DEV_FEE_ADDRESS');
 +        });
++        it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty', 'MAINNET', '', undefined])('reports NETWORK=%s on Bitcoin Cash, and does not fail', (network) => {
++            expect(checkCoinConfiguration({ COIN: 'bch', NETWORK: network })).toContain('Invalid NETWORK');
++            expect(decodeBchAddress(CASH_P2PKH, network)).toBeNull();
++            expect(decodeBchAddress(CASH_P2PKH.split(':')[1], network)).toBeNull();
++            expect(decodeBchAddress(LEGACY_P2PKH, network)).toBeNull();
++            expect(isValidPayoutAddress(CASH_P2PKH.split(':')[1], network, 'bch')).toBe(false);
++        });
 +        it('reports a bad network and a bad coin', () => {
 +            expect(checkCoinConfiguration({ COIN: 'bch', NETWORK: 'signet' })).toContain('NETWORK');
 +            expect(checkCoinConfiguration({ COIN: 'doge', NETWORK: 'mainnet' })).toContain('Invalid COIN');
@@ -1714,20 +2968,34 @@ index 0000000..67a99e7
 +
 +    describe('chainMatchesNetwork', () => {
 +        it.each([
-+            ['main', 'mainnet', true],
-+            ['test', 'mainnet', false],
-+            ['regtest', 'mainnet', false],
-+            ['regtest', 'regtest', true],
-+            ['main', 'regtest', false],
-+            ['test', 'testnet', true],
-+            ['test4', 'testnet', true],
-+            ['chip', 'testnet', true],
-+            ['main', 'testnet', false],
-+            ['regtest', 'testnet', false],
-+            ['main', undefined, false],
-+            [undefined, 'testnet', false],
-+        ])('node chain %s with NETWORK=%s: %s', (chain, network, expected) => {
-+            expect(chainMatchesNetwork(chain, network)).toBe(expected);
++            ['main', 'mainnet', 'bch', true],
++            ['main', 'mainnet', 'btc', true],
++            ['test', 'mainnet', 'bch', false],
++            ['regtest', 'mainnet', 'bch', false],
++            ['regtest', 'regtest', 'bch', true],
++            ['main', 'regtest', 'bch', false],
++            // The test networks of Bitcoin Cash Node (chainparamsbase.cpp).
++            ['test', 'testnet', 'bch', true],
++            ['test4', 'testnet', 'bch', true],
++            ['scale', 'testnet', 'bch', true],
++            ['chip', 'testnet', 'bch', true],
++            // The test networks of Bitcoin Core.
++            ['test', 'testnet', 'btc', true],
++            ['testnet4', 'testnet', 'btc', true],
++            ['signet', 'testnet', 'btc', true],
++            // A test network of the other coin, and names that no node gives.
++            ['signet', 'testnet', 'bch', false],
++            ['testnet4', 'testnet', 'bch', false],
++            ['chip', 'testnet', 'btc', false],
++            ['something', 'testnet', 'bch', false],
++            ['', 'testnet', 'bch', false],
++            ['main', 'testnet', 'bch', false],
++            ['regtest', 'testnet', 'bch', false],
++            ['main', undefined, 'bch', false],
++            ['main', 'constructor', 'bch', false],
++            [undefined, 'testnet', 'bch', false],
++        ])('node chain %s with NETWORK=%s and COIN=%s: %s', (chain: string, network: string, coin: 'btc' | 'bch', expected: boolean) => {
++            expect(chainMatchesNetwork(chain, network, coin)).toBe(expected);
 +        });
 +    });
 +
@@ -1745,10 +3013,10 @@ index 0000000..67a99e7
 +});
 diff --git a/src/utils/coin.ts b/src/utils/coin.ts
 new file mode 100644
-index 0000000..ae6c261
+index 0000000..ad29681
 --- /dev/null
 +++ b/src/utils/coin.ts
-@@ -0,0 +1,332 @@
+@@ -0,0 +1,339 @@
 +import { validate as validateBitcoinAddress } from 'bitcoin-address-validation';
 +import * as bitcoinjs from 'bitcoinjs-lib';
 +import * as bs58 from 'bs58';
@@ -1774,11 +3042,12 @@ index 0000000..ae6c261
 +}
 +
 +const CASHADDR_CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
-+const CASHADDR_PREFIXES: { [network: string]: string } = {
++// No prototype: a name such as "constructor" must not look like a network.
++const CASHADDR_PREFIXES: { [network: string]: string } = Object.assign(Object.create(null), {
 +    mainnet: 'bitcoincash',
 +    testnet: 'bchtest',
 +    regtest: 'bchreg',
-+};
++});
 +
 +// Version byte type bits (https://reference.cash/protocol/blockchain/encoding/cashaddr)
 +const CASHADDR_TYPE_P2PKH = 0;
@@ -2034,7 +3303,8 @@ index 0000000..ae6c261
 +        return null;
 +    }
 +    const network = env.NETWORK;
-+    if (CASHADDR_PREFIXES[network] == null) {
++    // An own key only: names such as "constructor" are not networks.
++    if (typeof network !== 'string' || !Object.prototype.hasOwnProperty.call(CASHADDR_PREFIXES, network)) {
 +        return `Invalid NETWORK configuration for Bitcoin Cash: ${network}`;
 +    }
 +    const devFeeAddress = env.DEV_FEE_ADDRESS;
@@ -2065,11 +3335,16 @@ index 0000000..ae6c261
 +    return typeof checkpointHash === 'string' && checkpointHash.toLowerCase() === CHAIN_CHECKPOINTS[coin].hash;
 +}
 +
++// The names that the nodes of each coin give to their test networks.
++const TEST_CHAINS: { [coin in Coin]: string[] } = {
++    btc: ['test', 'testnet4', 'signet'],
++    bch: ['test', 'test4', 'scale', 'chip'],
++};
++
 +/**
 + * Says whether the chain name from getmininginfo fits the NETWORK setting.
-+ * Test networks have several names (test, test4, testnet4, signet, chip...).
 + */
-+export function chainMatchesNetwork(chain: string, network: string): boolean {
++export function chainMatchesNetwork(chain: string, network: string, coin: Coin): boolean {
 +    if (network === 'mainnet') {
 +        return chain === 'main';
 +    }
@@ -2077,7 +3352,7 @@ index 0000000..ae6c261
 +        return chain === 'regtest';
 +    }
 +    if (network === 'testnet') {
-+        return typeof chain === 'string' && chain.length > 0 && chain !== 'main' && chain !== 'regtest';
++        return TEST_CHAINS[coin].includes(chain);
 +    }
 +    return false;
 +}
