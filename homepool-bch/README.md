@@ -28,8 +28,11 @@ The patch adds one setting, `COIN`. The default, `btc`, keeps the upstream behav
   the shares that a miner sent before it disconnected, skips the other lines, and sends each block
   to the node once.
 - Writes the statistics of an accepted share in the background, in the order of the shares, so that
-  a slow database does not delay the next share. Upstream finishes this write before it reads the
-  next line from the miner.
+  a slow database does not delay the next share. Each record keeps the difficulty and the time that
+  its share came in with. Upstream finishes this write before it reads the next line from the miner.
+- Keeps running when the difficulty check, which runs each minute for each miner, fails. Shares
+  that give no time span, for example after a database stall, give no new difficulty. Upstream
+  ends the pool process on this error.
 - Runs each step of the block record on its own: the notification still goes out when the pool
   cannot save the block in its database.
 - Sends a block to the node again when the `submitblock` call fails, for example on a timeout or
@@ -37,16 +40,20 @@ The patch adds one setting, `COIN`. The default, `btc`, keeps the upstream behav
   background. An answer from the node, also a rejection, ends the attempts. So does the error that
   the node cannot decode the block. At the first failure, the pool prints the block in its log
   and saves the block record, so that you can send the block with `submitblock` if the pool stops.
-  It prints the block again if no attempt gets an answer.
+  It prints the block again if no attempt gets an answer. Only a text answer from the node, or the
+  error with code -22, ends the attempts.
 - Keeps running when the node cannot give a block template, or gives one that the pool cannot
-  read, and asks again each second. Upstream ends the pool process on this error, which also ends
-  the attempts to send a block. This applies when `COIN` is set, to `btc` or `bch`.
+  use, and asks again each second. Upstream ends the pool process on this error, which also ends
+  the attempts to send a block. If the first template of a new block is not usable, the next job
+  still tells the miners to drop the work for the old block. This applies when `COIN` is set, to
+  `btc` or `bch`.
 - Uses a limit of 10 seconds for an RPC call when `BITCOIN_RPC_TIMEOUT` is not set to a positive
   number. With no limit, a call that the node never answers holds a block back. This also applies
   when `COIN` is set, to `btc` or `bch`.
 - Takes an HTTP answer that is not a JSON-RPC answer, for example an error page from a proxy, as a
-  failed call. Upstream takes such an answer to `submitblock` as success. This also applies when
-  `COIN` is set, to `btc` or `bch`.
+  failed call. A JSON-RPC answer has a result, an error, and the ID of the request, and its error
+  is empty or has a number as its code. Upstream takes any answer to `submitblock` with no error as
+  success. This also applies when `COIN` is set, to `btc` or `bch`.
 - Refuses a second `mining.authorize` on a connection when it names a different payout address.
   Jobs that the pool already sent on that connection pay the first address.
 - Refuses to start when `COIN` or `NETWORK` is not valid, when `DEV_FEE_ADDRESS` is not a Bitcoin
@@ -61,11 +68,15 @@ When you set `COIN`, to `btc` or `bch`, the pool also checks the node before it 
 - On mainnet, the block hash at a checkpoint height must be the one for that coin. For Bitcoin
   Cash, the checkpoint is block 661648, which Bitcoin, Bitcoin SV, and eCash do not share.
 - If the node is on a different chain or network, the pool stops. If the node gives no answer, an
-  error, or an answer that is not complete, the pool sends no new work and checks again.
+  error, or an answer that is not complete, the pool sends no new work and checks again. A chain
+  name is complete when it has letters and digits only.
 - The pool repeats the check each time the node reports a new block count or a new chain name. On
   mainnet, this is one more `getblockhash` call for each block.
 - The pool asks the node for its chain name and block count again before each block template, and
   takes the template only if the check passes. A block that a miner finds always goes to the node.
+- The pool makes one template request for each check. It uses the template only if the template
+  has every field that the pool reads, in the right form, and is for the block after the checked
+  one. It does not use a template that an earlier run or another pool process kept in the database.
 
 When you don't set `COIN`, the pool makes none of these checks and behaves as upstream does.
 
@@ -138,6 +149,14 @@ Exit code 0 means every requested check passed.
 - While the node is down, connected miners keep the last job, and the pool does not disconnect
   them. Miners with a backup pool do not switch to it. The work is of no use until the node is back.
 - A share line that a miner sends without a line end before it disconnects is not read.
+- The reply to a block share waits for the first `submitblock` call, for at most the RPC time
+  limit. Lines that the miner sent in the same piece of data wait with it.
+- As in upstream Public Pool, a job is good for five minutes unless a new block comes first. The
+  pool sends a new job each minute. A share for a job that is older than five minutes gets the
+  answer "Job not found", also when it is a block.
+- As in upstream Public Pool, the pool reads the cookie file of `BITCOIN_RPC_COOKIEFILE` once, when
+  it starts. If the node writes a new cookie when it starts again, start the pool again too, or use
+  a user name and password.
 - As in upstream Public Pool, job IDs are valid for the whole pool. If a miner submits a job ID
   that the pool sent on another connection, a block still pays the address of the connection that
   got the job, but the block record names the connection that submitted it. A miner doesn't do this
@@ -155,6 +174,10 @@ Exit code 0 means every requested check passed.
 
 ## Change history
 
+- **v5:** Changes after a fourth review: a share record keeps the difficulty and time of its
+  share, the difficulty check cannot end the pool, stricter checks of the node's answers and of
+  each block template, no template from the database, and a clean job after a template that the
+  pool could not use.
 - **v4:** Changes after three more independent reviews: a block share behind other lines on a
   closed connection, share statistics in the background, the block record steps on their own, the
   repeated node check, no stop on an incomplete answer from the node, the fixed list of test
