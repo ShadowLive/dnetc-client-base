@@ -159,6 +159,14 @@ Exit code 0 means every requested check passed.
 - After the share records waited for the database, the hashrate that the pool shows can be wrong
   for some minutes. The records themselves have the correct difficulty and time.
 - A share line that a miner sends without a line end before it disconnects is not read.
+- As in upstream Public Pool, the pool learns of a new block from a poll each 500 ms. If the
+  regular template refresh sees the new block first, the pool sends a job for it, and the poll
+  then sends a second job with `clean_jobs` and drops the first one. A share for the first job
+  that arrives after that gets the answer "Job not found", also when it is a block. The window is
+  a few milliseconds.
+- As in upstream Public Pool, a database error at the moment that a miner disconnects can end the
+  pool process. The container starts it again. A block that the pool was still sending to the
+  node is in the log (see above).
 - The reply to a block share waits for the first `submitblock` call, for at most the RPC time
   limit. Lines that the miner sent in the same piece of data wait with it.
 - As in upstream Public Pool, a job is good for five minutes unless a new block comes first. The
