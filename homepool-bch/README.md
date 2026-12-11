@@ -76,7 +76,8 @@ When you set `COIN`, to `btc` or `bch`, the pool also checks the node before it 
   takes the template only if the check passes. A block that a miner finds always goes to the node.
 - The pool makes one template request for each check. It uses the template only if the template
   has every field that the pool reads, in the right form, and is for the block after the checked
-  one. It does not use a template that an earlier run or another pool process kept in the database.
+  one. It does not read a template from the database, where upstream keeps templates for other
+  pool processes, and it does not write one there. A slow database does not delay a job.
 
 When you don't set `COIN`, the pool makes none of these checks and behaves as upstream does.
 
@@ -93,7 +94,7 @@ npm install
 npx jest
 ```
 
-The test run reports 19 suites and 307 tests.
+The test run reports 20 suites and 419 tests.
 
 ## Configure the pool
 
@@ -148,6 +149,15 @@ Exit code 0 means every requested check passed.
   same block count, the pool finds the change at the next block, not before.
 - While the node is down, connected miners keep the last job, and the pool does not disconnect
   them. Miners with a backup pool do not switch to it. The work is of no use until the node is back.
+- If the node gets a new block between the check and the template request, the pool refuses that
+  template and asks again one second later. The miners work on the old block for that second.
+- The pool checks the form of a block template, not the range of each value. It relies on the node
+  for templates that are correct.
+- The check for a JSON-RPC answer applies to answers with an HTTP success status. Bitcoin Cash Node
+  sends its errors with an HTTP error status, and the pool takes the error code from them as it is.
+  Connect the pool to the node directly, not through a proxy that can answer in the node's place.
+- After the share records waited for the database, the hashrate that the pool shows can be wrong
+  for some minutes. The records themselves have the correct difficulty and time.
 - A share line that a miner sends without a line end before it disconnects is not read.
 - The reply to a block share waits for the first `submitblock` call, for at most the RPC time
   limit. Lines that the miner sent in the same piece of data wait with it.
@@ -174,10 +184,10 @@ Exit code 0 means every requested check passed.
 
 ## Change history
 
-- **v5:** Changes after a fourth review: a share record keeps the difficulty and time of its
+- **v5:** Changes after two more reviews: a share record keeps the difficulty and time of its
   share, the difficulty check cannot end the pool, stricter checks of the node's answers and of
-  each block template, no template from the database, and a clean job after a template that the
-  pool could not use.
+  each block template, no template from or to the database, and a clean job after a template that
+  the pool could not use.
 - **v4:** Changes after three more independent reviews: a block share behind other lines on a
   closed connection, share statistics in the background, the block record steps on their own, the
   repeated node check, no stop on an incomplete answer from the node, the fixed list of test
