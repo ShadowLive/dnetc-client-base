@@ -158,10 +158,21 @@ Exit code 0 means every requested check passed.
   Connect the pool to the node directly, not through a proxy that can answer in the node's place.
 - After the share records waited for the database, the hashrate that the pool shows can be wrong
   for some minutes. The records themselves have the correct difficulty and time.
+- For the first shares on a new connection, the hashrate that the pool shows can be much too high,
+  or empty in the API. The next share corrects it.
+- As in upstream Public Pool, the pool rounds a suggested difficulty with 32-bit arithmetic. A
+  suggestion of 2^31 or more gives a wrong difficulty, or none. This needs five or more shares
+  within about one millisecond and no share after them before the next check. The check one minute
+  later corrects it.
+- If the pool cannot read a transaction in a template, and the node then sends the same
+  transaction ID with correct data at the same job time, the pool sends no new job until the next
+  template change. Bitcoin Cash Node does not send such templates.
+- The last log line after nine `submitblock` attempts is not written when the last answer is not
+  text and not an object. The block is in the log from the first attempt.
 - A share line that a miner sends without a line end before it disconnects is not read.
 - As in upstream Public Pool, the pool learns of a new block from a poll each 500 ms. If the
-  regular template refresh sees the new block first, the pool sends a job for it, and the poll
-  then sends a second job with `clean_jobs` and drops the first one. A share for the first job
+  regular template refresh sees the new block first, the pool sends a job for it without
+  `clean_jobs`, and the poll then sends a second job with `clean_jobs` and drops the first one. A share for the first job
   that arrives after that gets the answer "Job not found", also when it is a block. The window is
   a few milliseconds.
 - As in upstream Public Pool, a database error at the moment that a miner disconnects can end the
