@@ -1,0 +1,1234 @@
+diff --git a/.env.example b/.env.example
+index 5516eba..e83b3a1 100644
+--- a/.env.example
++++ b/.env.example
+@@ -37,3 +37,9 @@ NETWORK=mainnet
+ API_SECURE=false
+ # Default is "Public-Pool", you can change it to any string it will be removed if it will make the block or coinbase script too big
+ POOL_IDENTIFIER="Public-Pool"
++
++# btc (default) | bch
++# bch targets a Bitcoin Cash node (for example Bitcoin Cash Node): no SegWit,
++# CashAddr or legacy payout addresses. Keep DEV_FEE_ADDRESS empty or set it
++# to a Bitcoin Cash address, and leave external share submission disabled.
++COIN=btc
+diff --git a/src/controllers/client/client.controller.bch.spec.ts b/src/controllers/client/client.controller.bch.spec.ts
+new file mode 100644
+index 0000000..60aa3e8
+--- /dev/null
++++ b/src/controllers/client/client.controller.bch.spec.ts
+@@ -0,0 +1,32 @@
++import { ClientController } from './client.controller';
++
++const CANONICAL = 'qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a';
++
++describe('ClientController address keys', () => {
++
++    function createController(settings: { [key: string]: string }) {
++        const clientService: any = { getByAddress: jest.fn().mockResolvedValue([]) };
++        const addressSettingsService: any = { getSettings: jest.fn().mockResolvedValue(null) };
++        const controller = new ClientController(clientService, {} as any, addressSettingsService, { get: (key: string) => settings[key] } as any);
++        return { controller, clientService, addressSettingsService };
++    }
++
++    it.each([
++        CANONICAL,
++        `bitcoincash:${CANONICAL}`,
++        `BITCOINCASH:${CANONICAL.toUpperCase()}`,
++        CANONICAL.toUpperCase(),
++        '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu',
++    ])('looks up %s under the canonical Bitcoin Cash address', async (spelling) => {
++        const { controller, clientService, addressSettingsService } = createController({ COIN: 'bch', NETWORK: 'mainnet' });
++        await controller.getClientInfo(spelling);
++        expect(clientService.getByAddress).toHaveBeenCalledWith(CANONICAL);
++        expect(addressSettingsService.getSettings).toHaveBeenCalledWith(CANONICAL, false);
++    });
++
++    it('passes Bitcoin addresses through unchanged', async () => {
++        const { controller, clientService } = createController({ NETWORK: 'mainnet' });
++        await controller.getClientInfo('1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu');
++        expect(clientService.getByAddress).toHaveBeenCalledWith('1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu');
++    });
++});
+diff --git a/src/controllers/client/client.controller.ts b/src/controllers/client/client.controller.ts
+index 4fe77ac..a55294e 100644
+--- a/src/controllers/client/client.controller.ts
++++ b/src/controllers/client/client.controller.ts
+@@ -1,8 +1,10 @@
+-import { Controller, Get, NotFoundException, Param } from '@nestjs/common';
++import { Controller, Get, NotFoundException, Optional, Param } from '@nestjs/common';
++import { ConfigService } from '@nestjs/config';
+ 
+ import { AddressSettingsService } from '../../ORM/address-settings/address-settings.service';
+ import { ClientStatisticsService } from '../../ORM/client-statistics/client-statistics.service';
+ import { ClientService } from '../../ORM/client/client.service';
++import { canonicalPayoutAddress, parseCoin } from '../../utils/coin';
+ 
+ 
+ @Controller('client')
+@@ -11,12 +13,19 @@ export class ClientController {
+     constructor(
+         private readonly clientService: ClientService,
+         private readonly clientStatisticsService: ClientStatisticsService,
+-        private readonly addressSettingsService: AddressSettingsService
++        private readonly addressSettingsService: AddressSettingsService,
++        @Optional() private readonly configService?: ConfigService
+     ) { }
+ 
++    // Accept any spelling of a Bitcoin Cash address in the URL.
++    private key(address: string): string {
++        return canonicalPayoutAddress(address, this.configService?.get('NETWORK'), parseCoin(this.configService?.get('COIN')));
++    }
++
+ 
+     @Get(':address')
+     async getClientInfo(@Param('address') address: string) {
++        address = this.key(address);
+ 
+         const workers = await this.clientService.getByAddress(address);
+ 
+@@ -42,12 +51,14 @@ export class ClientController {
+ 
+     @Get(':address/chart')
+     async getClientInfoChart(@Param('address') address: string) {
++        address = this.key(address);
+         const chartData = await this.clientStatisticsService.getChartDataForAddress(address);
+         return chartData;
+     }
+ 
+     @Get(':address/:workerName')
+     async getWorkerGroupInfo(@Param('address') address: string, @Param('workerName') workerName: string) {
++        address = this.key(address);
+ 
+         const workers = await this.clientService.getByName(address, workerName);
+ 
+@@ -70,6 +81,7 @@ export class ClientController {
+ 
+     @Get(':address/:workerName/:sessionId')
+     async getWorkerInfo(@Param('address') address: string, @Param('workerName') workerName: string, @Param('sessionId') sessionId: string) {
++        address = this.key(address);
+ 
+         const worker = await this.clientService.getBySessionId(address, workerName, sessionId);
+         if (worker == null) {
+diff --git a/src/main.ts b/src/main.ts
+index 514c703..9abf43b 100644
+--- a/src/main.ts
++++ b/src/main.ts
+@@ -7,6 +7,7 @@ import { readFileSync } from 'fs';
+ import * as ecc from 'tiny-secp256k1';
+ 
+ import { AppModule } from './app.module';
++import { checkCoinConfiguration } from './utils/coin';
+ 
+ async function bootstrap() {
+ 
+@@ -15,6 +16,12 @@ async function bootstrap() {
+     return;
+   }
+ 
++  const configurationProblem = checkCoinConfiguration(process.env);
++  if (configurationProblem != null) {
++    console.error(configurationProblem);
++    process.exit(1);
++  }
++
+   let options = {};
+   const secure = process.env.API_SECURE?.toLowerCase() == 'true';
+   if (secure) {
+diff --git a/src/models/MiningJob.bch.spec.ts b/src/models/MiningJob.bch.spec.ts
+new file mode 100644
+index 0000000..db0ff8a
+--- /dev/null
++++ b/src/models/MiningJob.bch.spec.ts
+@@ -0,0 +1,127 @@
++import * as bitcoinjs from 'bitcoinjs-lib';
++import { BehaviorSubject, firstValueFrom } from 'rxjs';
++
++import { BCH_TEMPLATE } from '../../test/models/BchTemplate';
++import { StratumV1JobsService } from '../services/stratum-v1-jobs.service';
++import { MiningJob } from './MiningJob';
++
++const PAYOUT_ADDRESS = 'bchreg:qzm7dhlkrk6npzmtrx9afkul84dxxr399gc0mhpc5z';
++const PAYOUT_SCRIPT = '76a914b7e6dff61db5308b6b198bd4db9f3d5a630e252a88ac';
++const FEE_ADDRESS = 'bchreg:pr6m7j9njldwwzlg9v7v53unlr4jkmx6eykjwwl3hd';
++const FEE_SCRIPT = 'a914f5bf48b397dae70be82b3cca4793f8eb2b6cdac987';
++const P2SH32_ADDRESS = 'bchreg:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqtrje0dvj';
++const P2SH32_SCRIPT = 'aa203173ef6623c6b48ffd1a3dcc0cc6489b0a07bb47a37f47cfef4fe69de825c06087';
++
++const EXTRANONCE1 = '5359a627';
++const EXTRANONCE2 = '000000000000002a';
++
++describe('MiningJob on Bitcoin Cash', () => {
++
++    const configService: any = {
++        get: (key: string) => ({ COIN: 'bch', NETWORK: 'regtest' }[key] ?? null)
++    };
++
++    async function buildJob(payoutInformation: any[] = [{ address: PAYOUT_ADDRESS, percent: 100 }]) {
++        const bitcoinRpcService: any = {
++            newBlock$: new BehaviorSubject({ blocks: BCH_TEMPLATE.height - 1 }),
++            getBlockTemplate: jest.fn().mockResolvedValue(BCH_TEMPLATE)
++        };
++        const jobsService = new StratumV1JobsService(bitcoinRpcService, configService);
++        const jobTemplate = await firstValueFrom(jobsService.newMiningJob$);
++        const job = new MiningJob(configService, bitcoinjs.networks.regtest, '1', payoutInformation, jobTemplate);
++        return { job, jobTemplate };
++    }
++
++    it('builds a coinbase with no witness and no witness commitment', async () => {
++        const { job, jobTemplate } = await buildJob();
++        const coinbase = job.cloneCoinbaseTransaction();
++
++        expect(jobTemplate.block.witnessCommit).toBeUndefined();
++        expect(coinbase.hasWitnesses()).toBe(false);
++        expect(coinbase.outs.length).toEqual(1);
++        expect(coinbase.outs[0].script.toString('hex')).toEqual(PAYOUT_SCRIPT);
++        expect(coinbase.outs[0].value).toEqual(BCH_TEMPLATE.coinbasevalue);
++    });
++
++    it('starts the coinbase script with the BIP34 height', async () => {
++        const { job } = await buildJob();
++        const scriptSig = job.cloneCoinbaseTransaction().ins[0].script.toString('hex');
++        // 950000 = 0x0e7ef0, pushed as three little-endian bytes.
++        expect(scriptSig.startsWith('03f07e0e')).toBe(true);
++        expect(scriptSig.length / 2).toBeLessThanOrEqual(100);
++    });
++
++    it('pays a P2SH32 address', async () => {
++        const { job } = await buildJob([{ address: P2SH32_ADDRESS, percent: 100 }]);
++        expect(job.cloneCoinbaseTransaction().outs[0].script.toString('hex')).toEqual(P2SH32_SCRIPT);
++    });
++
++    it('splits the reward when a fee address is set', async () => {
++        const { job } = await buildJob([
++            { address: FEE_ADDRESS, percent: 1.5 },
++            { address: PAYOUT_ADDRESS, percent: 98.5 }
++        ]);
++        const coinbase = job.cloneCoinbaseTransaction();
++        expect(coinbase.outs.length).toEqual(2);
++        expect(coinbase.outs[0].script.toString('hex')).toEqual(FEE_SCRIPT);
++        expect(coinbase.outs[1].script.toString('hex')).toEqual(PAYOUT_SCRIPT);
++        expect(coinbase.outs[1].value).toEqual(Math.floor(BCH_TEMPLATE.coinbasevalue * 0.985));
++        expect(coinbase.outs[0].value + coinbase.outs[1].value).toEqual(BCH_TEMPLATE.coinbasevalue);
++    });
++
++    it('serialises a block whose merkle root commits to every template transaction', async () => {
++        const { job, jobTemplate } = await buildJob();
++        expect(jobTemplate.merkle_branch.length).toBeGreaterThan(1);
++
++        const block = job.copyAndUpdateBlock(jobTemplate, 0, 2991030, EXTRANONCE1, EXTRANONCE2, jobTemplate.block.timestamp);
++        const hex = block.toHex(false);
++
++        // Parse the bytes again and recompute the merkle root from the transactions.
++        const parsed = bitcoinjs.Block.fromHex(hex);
++        expect(parsed.transactions.length).toEqual(BCH_TEMPLATE.transactions.length + 1);
++        expect(parsed.hasWitness()).toBe(false);
++        expect(parsed.checkTxRoots()).toBe(true);
++
++        // The template transactions follow the coinbase, byte for byte and in the node's order.
++        const coinbaseHex = parsed.transactions[0].toHex();
++        expect(hex.slice(160, 162)).toEqual('05');
++        expect(hex.slice(162)).toEqual(coinbaseHex + BCH_TEMPLATE.transactions.map(tx => tx.data).join(''));
++        parsed.transactions.slice(1).forEach((tx, i) => expect(tx.getId()).toEqual(BCH_TEMPLATE.transactions[i].txid));
++
++        // The coinbase has no SegWit marker: an input count follows the version.
++        expect(coinbaseHex.slice(0, 10)).toEqual('0200000001');
++
++        // The header that miners hash is the header of this block.
++        const header = job.buildHeaderBuffer(jobTemplate, 0, 2991030, EXTRANONCE1, EXTRANONCE2, jobTemplate.block.timestamp);
++        expect(hex.slice(0, 160)).toEqual(header.toString('hex'));
++        expect(parsed.prevHash.reverse().toString('hex')).toEqual(BCH_TEMPLATE.previousblockhash);
++        expect(parsed.bits).toEqual(parseInt(BCH_TEMPLATE.bits, 16));
++    });
++
++    it('gives miners a coinbase and branches that fold to the same merkle root', async () => {
++        const { job, jobTemplate } = await buildJob();
++        const notify = JSON.parse(job.response(jobTemplate)).params;
++        const coinbase = Buffer.from(notify[2] + EXTRANONCE1 + EXTRANONCE2 + notify[3], 'hex');
++        let root = bitcoinjs.crypto.hash256(coinbase);
++        for (const branch of notify[4]) {
++            root = bitcoinjs.crypto.hash256(Buffer.concat([root, Buffer.from(branch, 'hex')]));
++        }
++        const block = job.copyAndUpdateBlock(jobTemplate, 0, 1, EXTRANONCE1, EXTRANONCE2, jobTemplate.block.timestamp);
++        const expected = bitcoinjs.Block.calculateMerkleRoot(bitcoinjs.Block.fromHex(block.toHex(false)).transactions);
++        expect(root.toString('hex')).toEqual(expected.toString('hex'));
++    });
++
++    it('applies a version-rolling mask to the header and the block alike', async () => {
++        const { job, jobTemplate } = await buildJob();
++        const mask = 0x1fffe000;
++        const header = job.buildHeaderBuffer(jobTemplate, mask, 7, EXTRANONCE1, EXTRANONCE2, jobTemplate.block.timestamp);
++        const block = job.copyAndUpdateBlock(jobTemplate, mask, 7, EXTRANONCE1, EXTRANONCE2, jobTemplate.block.timestamp);
++        expect(header.readInt32LE(0)).toEqual(BCH_TEMPLATE.version ^ mask);
++        expect(block.toHex(true)).toEqual(header.toString('hex'));
++    });
++
++    it('refuses to build a job for an address that is not Bitcoin Cash', async () => {
++        await expect(buildJob([{ address: 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq', percent: 100 }]))
++            .rejects.toThrow('Invalid Bitcoin Cash payout address');
++    });
++});
+diff --git a/src/models/MiningJob.ts b/src/models/MiningJob.ts
+index ad4bc91..96f9c74 100644
+--- a/src/models/MiningJob.ts
++++ b/src/models/MiningJob.ts
+@@ -6,6 +6,7 @@ import { eResponseMethod } from './enums/eResponseMethod';
+ import { IMiningNotify } from './stratum-messages/IMiningNotify';
+ import { ConfigService } from '@nestjs/config';
+ import { TOTAL_EXTRANONCE_SIZE_BYTES } from './stratum.constants';
++import { Coin, decodeBchAddress, parseCoin } from '../utils/coin';
+ 
+ const MAX_BLOCK_WEIGHT = 4000000;
+ const MAX_SCRIPT_SIZE = 100; //   https://github.com/bitcoin/bitcoin/blob/ffdc3d6060f6e65e69cf115a13b83e6eb4a0a0a8/src/consensus/tx_check.cpp#L49
+@@ -26,6 +27,9 @@ export class MiningJob {
+     public networkDifficulty: number;
+     public creation: number;
+ 
++    private coin: Coin;
++    private networkName: string;
++
+     constructor(
+         configService: ConfigService,
+         private network: bitcoinjs.networks.Network,
+@@ -34,6 +38,8 @@ export class MiningJob {
+         jobTemplate: IJobTemplate
+     ) {
+ 
++        this.coin = parseCoin(configService.get('COIN'));
++        this.networkName = configService.get('NETWORK') || 'mainnet';
+         this.creation = new Date().getTime();
+         this.jobTemplateId = jobTemplate.blockData.id;
+         this.merkleBranchBuffers = jobTemplate.merkle_branch.map(branch => Buffer.from(branch, 'hex'));
+@@ -71,13 +77,19 @@ export class MiningJob {
+         }
+ 
+         this.coinbaseTransaction.ins[0].script = script;
+-        this.coinbaseTransaction.addOutput(bitcoinjs.script.compile([bitcoinjs.opcodes.OP_RETURN, Buffer.concat([segwitMagicBits, jobTemplate.block.witnessCommit])]), 0);
+ 
+-        // Check if the pool identifier is too long
+-        if ((this.coinbaseTransaction.weight() + jobTemplate.block.weight()) > MAX_BLOCK_WEIGHT) {
+-            console.warn('Block weight exceeds the maximum allowed weight, removing the pool identifier');
+-            let script = Buffer.concat([blockHeightLengthByte, blockHeightEncoded, padding]);
+-            this.coinbaseTransaction.ins[0].script = script;
++        // Bitcoin Cash has no SegWit: its coinbase carries no witness commitment,
++        // and its blocks are limited by size in bytes. The node reserves the
++        // coinbase space when it assembles the template.
++        if (this.coin !== 'bch') {
++            this.coinbaseTransaction.addOutput(bitcoinjs.script.compile([bitcoinjs.opcodes.OP_RETURN, Buffer.concat([segwitMagicBits, jobTemplate.block.witnessCommit])]), 0);
++
++            // Check if the pool identifier is too long
++            if ((this.coinbaseTransaction.weight() + jobTemplate.block.weight()) > MAX_BLOCK_WEIGHT) {
++                console.warn('Block weight exceeds the maximum allowed weight, removing the pool identifier');
++                let script = Buffer.concat([blockHeightLengthByte, blockHeightEncoded, padding]);
++                this.coinbaseTransaction.ins[0].script = script;
++            }
+         }
+ 
+         // get the non-witness coinbase tx
+@@ -194,15 +206,25 @@ export class MiningJob {
+         //Add any remaining sats from the Math.floor
+         coinbaseTransaction.outs[0].value += rewardBalance;
+ 
+-        const segwitWitnessReservedValue = Buffer.alloc(32, 0);
++        if (this.coin !== 'bch') {
++            const segwitWitnessReservedValue = Buffer.alloc(32, 0);
+ 
+-        //and the coinbase's input's witness must consist of a single 32-byte array for the witness reserved value
+-        coinbaseTransaction.ins[0].witness = [segwitWitnessReservedValue];
++            //and the coinbase's input's witness must consist of a single 32-byte array for the witness reserved value
++            coinbaseTransaction.ins[0].witness = [segwitWitnessReservedValue];
++        }
+ 
+         return coinbaseTransaction;
+     }
+ 
+     private getPaymentScript(address: string): Buffer {
++        if (this.coin === 'bch') {
++            const payout = decodeBchAddress(address, this.networkName);
++            if (payout == null) {
++                // Never build a coinbase that pays an unknown script.
++                throw new Error(`Invalid Bitcoin Cash payout address: ${address}`);
++            }
++            return payout.script;
++        }
+         const addressInfo = getAddressInfo(address);
+         switch (addressInfo.type) {
+             case AddressType.p2wpkh: {
+diff --git a/src/models/StratumV1Client.ts b/src/models/StratumV1Client.ts
+index 541fe96..23619f5 100644
+--- a/src/models/StratumV1Client.ts
++++ b/src/models/StratumV1Client.ts
+@@ -8,6 +8,7 @@ import { firstValueFrom, Subscription } from 'rxjs';
+ import { clearInterval } from 'timers';
+ 
+ import { AddressSettingsService } from '../ORM/address-settings/address-settings.service';
++import { canonicalPayoutAddress, parseCoin } from '../utils/coin';
+ import { BlocksService } from '../ORM/blocks/blocks.service';
+ import { ClientStatisticsService } from '../ORM/client-statistics/client-statistics.service';
+ import { ClientEntity } from '../ORM/client/client.entity';
+@@ -237,6 +238,11 @@ export class StratumV1Client {
+                 const errors = await validate(authorizationMessage, validatorOptions);
+ 
+                 if (errors.length === 0) {
++                    // One key per payout script, whichever way the miner spelled the address.
++                    authorizationMessage.address = canonicalPayoutAddress(
++                        authorizationMessage.address,
++                        this.configService.get('NETWORK'),
++                        parseCoin(this.configService.get('COIN')));
+                     this.clientAuthorization = authorizationMessage;
+                     if (this.clientSuggestedDifficulty == null && this.clientAuthorization.startingDiff != null && this.clientAuthorization.startingDiff > this.sessionDifficulty) {
+                         this.sessionDifficulty = this.clientAuthorization.startingDiff;
+diff --git a/src/models/validators/bitcoin-address.validator.spec.ts b/src/models/validators/bitcoin-address.validator.spec.ts
+new file mode 100644
+index 0000000..8ffc1d9
+--- /dev/null
++++ b/src/models/validators/bitcoin-address.validator.spec.ts
+@@ -0,0 +1,34 @@
++import { plainToInstance } from 'class-transformer';
++
++import { AuthorizationMessage } from '../stratum-messages/AuthorizationMessage';
++import { BitcoinAddressValidator } from './bitcoin-address.validator';
++
++const CASH = 'bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a';
++const SEGWIT = 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq';
++
++function validator(settings: { [key: string]: string }) {
++    return new BitcoinAddressValidator({ get: (key: string) => settings[key] } as any);
++}
++
++describe('BitcoinAddressValidator', () => {
++    it('validates Bitcoin addresses when COIN is not set', () => {
++        const btc = validator({ NETWORK: 'mainnet' });
++        expect(btc.validate(SEGWIT)).toBe(true);
++        expect(btc.validate(CASH)).toBe(false);
++        expect(btc.defaultMessage()).toEqual('Must be a bitcoin address');
++    });
++
++    it('validates Bitcoin Cash addresses when COIN is bch', () => {
++        const bch = validator({ NETWORK: 'mainnet', COIN: 'bch' });
++        expect(bch.validate(CASH)).toBe(true);
++        expect(bch.validate(CASH.split(':')[1])).toBe(true);
++        expect(bch.validate(SEGWIT)).toBe(false);
++        expect(bch.defaultMessage()).toEqual('Must be a Bitcoin Cash address');
++    });
++
++    it('keeps a CashAddr prefix when the username has a worker name', () => {
++        const message = plainToInstance(AuthorizationMessage, { id: 1, method: 'mining.authorize', params: [`${CASH}.rig1`, 'x'] });
++        expect(message.address).toEqual(CASH);
++        expect(message.worker).toEqual('rig1');
++    });
++});
+diff --git a/src/models/validators/bitcoin-address.validator.ts b/src/models/validators/bitcoin-address.validator.ts
+index bd7dac0..76e47ba 100644
+--- a/src/models/validators/bitcoin-address.validator.ts
++++ b/src/models/validators/bitcoin-address.validator.ts
+@@ -1,8 +1,9 @@
+ import { Injectable } from '@nestjs/common';
+ import { ConfigService } from '@nestjs/config';
+-import { validate } from 'bitcoin-address-validation';
+ import { registerDecorator, ValidationOptions, ValidatorConstraint, ValidatorConstraintInterface } from 'class-validator';
+ 
++import { isValidPayoutAddress, parseCoin } from '../../utils/coin';
++
+ 
+ @ValidatorConstraint({ name: 'bitcoinAddress', async: false })
+ @Injectable()
+@@ -13,11 +14,11 @@ export class BitcoinAddressValidator implements ValidatorConstraintInterface {
+     ) { }
+ 
+     validate(value: string): boolean {
+-        return validate(value, this.configService.get('NETWORK'));
++        return isValidPayoutAddress(value, this.configService.get('NETWORK'), parseCoin(this.configService.get('COIN')));
+     }
+ 
+     defaultMessage(): string {
+-        return 'Must be a bitcoin address';
++        return parseCoin(this.configService.get('COIN')) === 'bch' ? 'Must be a Bitcoin Cash address' : 'Must be a bitcoin address';
+     }
+ }
+ 
+diff --git a/src/services/bitcoin-rpc.service.bch.spec.ts b/src/services/bitcoin-rpc.service.bch.spec.ts
+new file mode 100644
+index 0000000..e59dac4
+--- /dev/null
++++ b/src/services/bitcoin-rpc.service.bch.spec.ts
+@@ -0,0 +1,62 @@
++import { FORK_BLOCK_HASHES, FORK_HEIGHT } from '../utils/coin';
++import { BitcoinRpcService } from './bitcoin-rpc.service';
++
++function createService(settings: { [key: string]: string }, results: { [method: string]: any }) {
++    const service: any = new BitcoinRpcService(
++        { get: (key: string) => settings[key] } as any,
++        { saveBlock: jest.fn().mockResolvedValue(undefined) } as any
++    );
++    const post = jest.fn(async (_url: string, body: any) => ({ data: { result: results[body.method], error: null } }));
++    service.client = { post };
++    return { service, post };
++}
++
++describe('BitcoinRpcService chain selection', () => {
++
++    let exit: jest.SpyInstance;
++
++    beforeEach(() => {
++        exit = jest.spyOn(process, 'exit').mockImplementation((() => undefined) as any);
++        jest.spyOn(console, 'error').mockImplementation(() => undefined);
++        jest.spyOn(console, 'log').mockImplementation(() => undefined);
++    });
++
++    afterEach(() => jest.restoreAllMocks());
++
++    it('asks a Bitcoin node for a SegWit template, exactly as upstream does', async () => {
++        const { service, post } = createService({}, { getblocktemplate: { transactions: [] } });
++        await service.loadBlockTemplate(1);
++        expect(post.mock.calls[0][1].params).toEqual([{ rules: ['segwit'], mode: 'template', capabilities: ['serverlist', 'proposal'] }]);
++    });
++
++    it('asks a Bitcoin Cash node for a template without the SegWit rule', async () => {
++        const { service, post } = createService({ COIN: 'bch' }, { getblocktemplate: { transactions: [] } });
++        await service.loadBlockTemplate(1);
++        expect(post.mock.calls[0][1].params).toEqual([{ mode: 'template', capabilities: ['serverlist', 'proposal'] }]);
++    });
++
++    it.each([
++        ['bch', FORK_BLOCK_HASHES.btc, true],
++        ['bch', FORK_BLOCK_HASHES.bch, false],
++        ['btc', FORK_BLOCK_HASHES.bch, true],
++        ['btc', FORK_BLOCK_HASHES.btc, false],
++    ])('with COIN=%s and fork block %s, stops: %s', async (coin, forkBlockHash, stops) => {
++        const miningInfo = { blocks: 981207, chain: 'main' };
++        const { service, post } = createService({ COIN: coin }, { getmininginfo: miningInfo, getblockhash: forkBlockHash });
++        await service.pollMiningInfo();
++        expect(post.mock.calls.map(call => call[1].method)).toEqual(['getmininginfo', 'getblockhash']);
++        expect(post.mock.calls[1][1].params).toEqual([FORK_HEIGHT]);
++        expect(exit).toHaveBeenCalledTimes(stops ? 1 : 0);
++
++        // A node on the right chain is checked once only.
++        await service.pollMiningInfo();
++        expect(post.mock.calls.filter(call => call[1].method === 'getblockhash').length).toEqual(stops ? 2 : 1);
++    });
++
++    it('does not check test chains', async () => {
++        const { service, post } = createService({ COIN: 'bch' }, { getmininginfo: { blocks: 113, chain: 'regtest' } });
++        await service.pollMiningInfo();
++        expect(post.mock.calls.map(call => call[1].method)).toEqual(['getmininginfo']);
++        expect(exit).not.toHaveBeenCalled();
++    });
++});
+diff --git a/src/services/bitcoin-rpc.service.ts b/src/services/bitcoin-rpc.service.ts
+index a809d62..bb931c4 100644
+--- a/src/services/bitcoin-rpc.service.ts
++++ b/src/services/bitcoin-rpc.service.ts
+@@ -8,11 +8,13 @@ import * as zmq from 'zeromq';
+ import { RpcBlockService } from '../ORM/rpc-block/rpc-block.service';
+ import { IBlockTemplate } from '../models/bitcoin-rpc/IBlockTemplate';
+ import { IMiningInfo } from '../models/bitcoin-rpc/IMiningInfo';
++import { FORK_HEIGHT, isWrongChain, parseCoin } from '../utils/coin';
+ 
+ @Injectable()
+ export class BitcoinRpcService implements OnModuleInit {
+ 
+     private blockHeight = 0;
++    private chainVerified = false;
+     private client: AxiosInstance;
+     private rpcRequestId = 0;
+     private _newBlock$: BehaviorSubject<IMiningInfo> = new BehaviorSubject(undefined);
+@@ -87,8 +89,33 @@ export class BitcoinRpcService implements OnModuleInit {
+         }
+     }
+ 
++    // Refuse to hand out work when COIN names one chain and the node follows
++    // the other: every block found that way would be invalid.
++    private async verifyChain(miningInfo: IMiningInfo) {
++        if (this.chainVerified || miningInfo.chain !== 'main' || miningInfo.blocks < FORK_HEIGHT) {
++            return;
++        }
++        let forkBlockHash: string;
++        try {
++            forkBlockHash = await this.callRpc<string>('getblockhash', [FORK_HEIGHT]);
++        } catch (e) {
++            console.error('Could not verify the node chain', e?.message ?? e);
++            return;
++        }
++        const coin = parseCoin(this.configService.get('COIN'));
++        if (isWrongChain(coin, forkBlockHash)) {
++            console.error(`COIN is ${coin} but the node at BITCOIN_RPC_URL follows the other chain. Stopping.`);
++            process.exit(1);
++            return;
++        }
++        this.chainVerified = true;
++    }
++
+     public async pollMiningInfo() {
+         const miningInfo = await this.getMiningInfo();
++        if (miningInfo != null) {
++            await this.verifyChain(miningInfo);
++        }
+         if (miningInfo != null && miningInfo.blocks > this.blockHeight) {
+             console.log("block height change");
+             this._newBlock$.next(miningInfo);
+@@ -145,15 +172,14 @@ export class BitcoinRpcService implements OnModuleInit {
+ 
+     private async loadBlockTemplate(blockHeight: number) {
+ 
++        // Bitcoin Cash has no SegWit, so its nodes take no 'segwit' rule.
++        const templateRequest = parseCoin(this.configService.get('COIN')) === 'bch'
++            ? { mode: 'template', capabilities: ['serverlist', 'proposal'] }
++            : { rules: ['segwit'], mode: 'template', capabilities: ['serverlist', 'proposal'] };
++
+         let blockTemplate: IBlockTemplate;
+         while (blockTemplate == null) {
+-            blockTemplate = await this.callRpc<IBlockTemplate>('getblocktemplate', [
+-                {
+-                    rules: ['segwit'],
+-                    mode: 'template',
+-                    capabilities: ['serverlist', 'proposal']
+-                }
+-            ]);
++            blockTemplate = await this.callRpc<IBlockTemplate>('getblocktemplate', [templateRequest]);
+         }
+ 
+ 
+diff --git a/src/services/stratum-v1-jobs.service.ts b/src/services/stratum-v1-jobs.service.ts
+index b94edbf..9a3322f 100644
+--- a/src/services/stratum-v1-jobs.service.ts
++++ b/src/services/stratum-v1-jobs.service.ts
+@@ -1,10 +1,12 @@
+-import { Injectable } from '@nestjs/common';
++import { Injectable, Optional } from '@nestjs/common';
++import { ConfigService } from '@nestjs/config';
+ import * as bitcoinjs from 'bitcoinjs-lib';
+ import * as merkle from 'merkle-lib';
+ import * as merkleProof from 'merkle-lib/proof';
+ import { combineLatest, delay, filter, from, interval, map, Observable, shareReplay, startWith, switchMap, tap } from 'rxjs';
+ 
+ import { MiningJob } from '../models/MiningJob';
++import { parseCoin } from '../utils/coin';
+ import { BitcoinRpcService } from './bitcoin-rpc.service';
+ 
+ export interface IJobTemplate {
+@@ -39,9 +41,13 @@ export class StratumV1JobsService {
+     private lastWorkSignature: string;
+ 
+     constructor(
+-        private readonly bitcoinRpcService: BitcoinRpcService
++        private readonly bitcoinRpcService: BitcoinRpcService,
++        @Optional() private readonly configService?: ConfigService
+     ) {
+ 
++        // Bitcoin Cash has no SegWit, so its templates get no witness data.
++        const segwit = parseCoin(this.configService?.get('COIN')) !== 'bch';
++
+         const refreshInterval$ = this.delay > 0
+             ? interval(60000).pipe(delay(this.delay), startWith(-1))
+             : interval(60000).pipe(startWith(-1));
+@@ -103,7 +109,9 @@ export class StratumV1JobsService {
+                 const tempCoinbaseTx = new bitcoinjs.Transaction();
+                 tempCoinbaseTx.version = 2;
+                 tempCoinbaseTx.addInput(Buffer.alloc(32, 0), 0xffffffff, 0xffffffff);
+-                tempCoinbaseTx.ins[0].witness = [Buffer.alloc(32, 0)];
++                if (segwit) {
++                    tempCoinbaseTx.ins[0].witness = [Buffer.alloc(32, 0)];
++                }
+                 transactions.unshift(tempCoinbaseTx);
+ 
+                 const transactionBuffers = transactions.map(tx => tx.getHash(false));
+@@ -121,7 +129,9 @@ export class StratumV1JobsService {
+                 block.timestamp = timestamp;
+ 
+                 block.transactions = transactions;
+-                block.witnessCommit = bitcoinjs.Block.calculateMerkleRoot(transactions, true);
++                if (segwit) {
++                    block.witnessCommit = bitcoinjs.Block.calculateMerkleRoot(transactions, true);
++                }
+ 
+                 const id = this.getNextTemplateId();
+                 this.latestJobTemplateId++;
+diff --git a/src/services/telegram.service.ts b/src/services/telegram.service.ts
+index 499a630..c060b65 100644
+--- a/src/services/telegram.service.ts
++++ b/src/services/telegram.service.ts
+@@ -5,6 +5,7 @@ import { validate } from 'bitcoin-address-validation';
+ import { Block } from 'bitcoinjs-lib';
+ 
+ import { TelegramSubscriptionsService } from '../ORM/telegram-subscriptions/telegram-subscriptions.service';
++import { canonicalPayoutAddress, isValidPayoutAddress, parseCoin } from '../utils/coin';
+ 
+ 
+ @Injectable()
+@@ -78,11 +79,15 @@ export class TelegramService implements OnModuleInit {
+         }
+ 
+         if (msg.text.startsWith('/subscribe')) {
+-            const address = msg.text.split('/subscribe ')[1];
+-            if (validate(address) == false) {
++            let address = msg.text.split('/subscribe ')[1];
++            const coin = parseCoin(this.configService.get('COIN'));
++            const network = this.configService.get('NETWORK') || 'mainnet';
++            const valid = coin === 'bch' ? isValidPayoutAddress(address, network, coin) : validate(address);
++            if (valid == false) {
+                 await this.sendMessage(msg.chat.id, 'Invalid address.');
+                 return;
+             }
++            address = canonicalPayoutAddress(address, network, coin);
+             await this.telegramSubscriptionsService.saveSubscription(msg.chat.id, address);
+             await this.sendMessage(msg.chat.id, 'Subscribed!');
+             return;
+diff --git a/src/utils/coin.spec.ts b/src/utils/coin.spec.ts
+new file mode 100644
+index 0000000..cdd25bb
+--- /dev/null
++++ b/src/utils/coin.spec.ts
+@@ -0,0 +1,207 @@
++import * as bitcoinjs from 'bitcoinjs-lib';
++
++import { canonicalPayoutAddress, checkCoinConfiguration, decodeBchAddress, FORK_BLOCK_HASHES, isValidPayoutAddress, isWrongChain, parseCoin } from './coin';
++
++// Vectors from the CashAddr specification.
++const LEGACY_P2PKH = '1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu';
++const CASH_P2PKH = 'bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a';
++const LEGACY_P2SH = '3CWFddi6m4ndiGyKqzYvsFYagqDLPVMTzC';
++const CASH_P2SH = 'bitcoincash:ppm2qsznhks23z7629mms6s4cwef74vcwvn0h829pq';
++
++describe('coin', () => {
++
++    describe('parseCoin', () => {
++        it('defaults to btc', () => {
++            expect(parseCoin(undefined)).toEqual('btc');
++            expect(parseCoin(null)).toEqual('btc');
++            expect(parseCoin('')).toEqual('btc');
++            expect(parseCoin('BTC')).toEqual('btc');
++        });
++        it('recognises bch', () => {
++            expect(parseCoin('bch')).toEqual('bch');
++            expect(parseCoin(' BCH ')).toEqual('bch');
++            expect(parseCoin('bitcoincash')).toEqual('bch');
++        });
++        it('rejects unknown coins', () => {
++            expect(() => parseCoin('doge')).toThrow();
++        });
++    });
++
++    describe('decodeBchAddress', () => {
++        it('decodes a CashAddr P2PKH address to the same script as its legacy form', () => {
++            const cash = decodeBchAddress(CASH_P2PKH, 'mainnet');
++            const legacy = decodeBchAddress(LEGACY_P2PKH, 'mainnet');
++            expect(cash.type).toEqual('p2pkh');
++            expect(cash.script.toString('hex')).toEqual(legacy.script.toString('hex'));
++            expect(cash.script.toString('hex')).toEqual(
++                bitcoinjs.payments.p2pkh({ address: LEGACY_P2PKH, network: bitcoinjs.networks.bitcoin }).output.toString('hex'));
++        });
++
++        it('decodes a CashAddr P2SH address to the same script as its legacy form', () => {
++            const cash = decodeBchAddress(CASH_P2SH, 'mainnet');
++            const legacy = decodeBchAddress(LEGACY_P2SH, 'mainnet');
++            expect(cash.type).toEqual('p2sh');
++            expect(cash.script.toString('hex')).toEqual(legacy.script.toString('hex'));
++            expect(cash.script.toString('hex')).toEqual(
++                bitcoinjs.payments.p2sh({ address: LEGACY_P2SH, network: bitcoinjs.networks.bitcoin }).output.toString('hex'));
++        });
++
++        it('accepts CashAddr without a prefix and in upper case', () => {
++            const expected = decodeBchAddress(CASH_P2PKH, 'mainnet').script.toString('hex');
++            expect(decodeBchAddress(CASH_P2PKH.split(':')[1], 'mainnet').script.toString('hex')).toEqual(expected);
++            expect(decodeBchAddress(CASH_P2PKH.toUpperCase(), 'mainnet').script.toString('hex')).toEqual(expected);
++        });
++
++        it('decodes a regtest address', () => {
++            const payout = decodeBchAddress('bchreg:qzm7dhlkrk6npzmtrx9afkul84dxxr399gc0mhpc5z', 'regtest');
++            expect(payout.script.toString('hex')).toEqual('76a914b7e6dff61db5308b6b198bd4db9f3d5a630e252a88ac');
++        });
++
++        it('rejects a bad checksum, mixed case and the wrong network', () => {
++            expect(decodeBchAddress(CASH_P2PKH.slice(0, -1) + 'q', 'mainnet')).toBeNull();
++            expect(decodeBchAddress('bitcoincash:Qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a', 'mainnet')).toBeNull();
++            expect(decodeBchAddress(CASH_P2PKH, 'testnet')).toBeNull();
++            expect(decodeBchAddress('bchreg:qzm7dhlkrk6npzmtrx9afkul84dxxr399gc0mhpc5z', 'mainnet')).toBeNull();
++        });
++
++        it('rejects SegWit and Taproot addresses', () => {
++            expect(decodeBchAddress('bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq', 'mainnet')).toBeNull();
++            expect(decodeBchAddress('bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr', 'mainnet')).toBeNull();
++        });
++
++        it('rejects junk', () => {
++            expect(decodeBchAddress('', 'mainnet')).toBeNull();
++            expect(decodeBchAddress('not-an-address', 'mainnet')).toBeNull();
++            expect(decodeBchAddress(undefined as any, 'mainnet')).toBeNull();
++        });
++    });
++
++    // Vectors made with an independent encoder. Bitcoin Cash Node 29.1.0
++    // `validateaddress` gave the same validity and scriptPubKey for each.
++    describe('decodeBchAddress edge cases', () => {
++        const H20 = 'f5bf48b397dae70be82b3cca4793f8eb2b6cdac9';
++        const H32 = '3173ef6623c6b48ffd1a3dcc0cc6489b0a07bb47a37f47cfef4fe69de825c060';
++        const P2PKH = `76a914${H20}88ac`;
++        const P2SH = `a914${H20}87`;
++        const P2SH32 = `aa20${H32}87`;
++
++        it.each([
++            ['P2PKH', 'bchreg:qr6m7j9njldwwzlg9v7v53unlr4jkmx6eyphnpcjvs', 'p2pkh', P2PKH, 'bchreg:qr6m7j9njldwwzlg9v7v53unlr4jkmx6eyphnpcjvs'],
++            ['P2SH', 'bchreg:pr6m7j9njldwwzlg9v7v53unlr4jkmx6eykjwwl3hd', 'p2sh', P2SH, 'bchreg:pr6m7j9njldwwzlg9v7v53unlr4jkmx6eykjwwl3hd'],
++            ['token-aware P2PKH', 'bchreg:zr6m7j9njldwwzlg9v7v53unlr4jkmx6eyxaqlk5nr', 'p2pkh', P2PKH, 'bchreg:qr6m7j9njldwwzlg9v7v53unlr4jkmx6eyphnpcjvs'],
++            ['token-aware P2SH', 'bchreg:rr6m7j9njldwwzlg9v7v53unlr4jkmx6ey3cas3hg7', 'p2sh', P2SH, 'bchreg:pr6m7j9njldwwzlg9v7v53unlr4jkmx6eykjwwl3hd'],
++            ['P2SH32', 'bchreg:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqtrje0dvj', 'p2sh32', P2SH32, 'bchreg:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqtrje0dvj'],
++            ['token-aware P2SH32', 'bchreg:rvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqeswckv4e', 'p2sh32', P2SH32, 'bchreg:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqtrje0dvj'],
++        ])('decodes %s', (_name, address, type, script, canonical) => {
++            const payout = decodeBchAddress(address, 'regtest');
++            expect(payout.type).toEqual(type);
++            expect(payout.script.toString('hex')).toEqual(script);
++            expect(payout.canonical).toEqual(canonical.split(':')[1]);
++        });
++
++        it.each([
++            ['a 32-byte hash with the P2PKH type', 'bchreg:qvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqz7udhe5r'],
++            ['unknown type 4', 'bchreg:yr6m7j9njldwwzlg9v7v53unlr4jkmx6ey0ru5y7ml'],
++            ['unknown type 15', 'bchreg:0r6m7j9njldwwzlg9v7v53unlr4jkmx6eyrdvxurc0'],
++            ['the reserved version bit', 'bchreg:sr6m7j9njldwwzlg9v7v53unlr4jkmx6eys4x8ntz9'],
++            ['a hash size that differs from the version byte', 'bchreg:q86m7j9njldwwzlg9v7v53unlr4jkmx6eywwkyly3s'],
++            ['non-zero padding', 'bchreg:qr6m7j9njldwwzlg9v7v53unlr4jkmx6e9j522p3l3'],
++        ])('rejects %s', (_name, address) => {
++            expect(decodeBchAddress(address, 'regtest')).toBeNull();
++        });
++
++        it('keeps each network to its own prefix and base58 versions', () => {
++            expect(decodeBchAddress('bchtest:qr6m7j9njldwwzlg9v7v53unlr4jkmx6eymt9qmp0k', 'testnet').script.toString('hex')).toEqual(P2PKH);
++            expect(decodeBchAddress('bchtest:qr6m7j9njldwwzlg9v7v53unlr4jkmx6eymt9qmp0k', 'mainnet')).toBeNull();
++            expect(decodeBchAddress('bchtest:qr6m7j9njldwwzlg9v7v53unlr4jkmx6eymt9qmp0k', 'regtest')).toBeNull();
++            expect(decodeBchAddress('bitcoincash:pr6m7j9njldwwzlg9v7v53unlr4jkmx6eyguug74nh', 'testnet')).toBeNull();
++            expect(decodeBchAddress('bitcoincash:pr6m7j9njldwwzlg9v7v53unlr4jkmx6eyguug74nh', 'mainnet').script.toString('hex')).toEqual(P2SH);
++            expect(decodeBchAddress('bitcoincash:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqaw3dsfwg', 'mainnet').script.toString('hex')).toEqual(P2SH32);
++            // Testnet legacy addresses on testnet and regtest only.
++            expect(decodeBchAddress('mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn', 'testnet').type).toEqual('p2pkh');
++            expect(decodeBchAddress('mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn', 'regtest').type).toEqual('p2pkh');
++            expect(decodeBchAddress('mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn', 'mainnet')).toBeNull();
++            expect(decodeBchAddress(LEGACY_P2PKH, 'testnet')).toBeNull();
++        });
++
++        it('rejects base58 addresses of other coins', () => {
++            // Litecoin P2PKH (version 0x30) and Dogecoin P2PKH (version 0x1e).
++            expect(decodeBchAddress('LM2WMpR1Rp6j3Sa59cMXMs1SPzj9eXpGc1', 'mainnet')).toBeNull();
++            expect(decodeBchAddress('DH5yaieqoZN36fDVciNyRueRGvGLR3mr7L', 'mainnet')).toBeNull();
++        });
++
++        it('rejects non-ASCII look-alike characters', () => {
++            // U+212A KELVIN SIGN lower-cases to "k".
++            const lookAlike = CASH_P2PKH.toUpperCase().replace('K', '\u212a');
++            expect(lookAlike).not.toEqual(CASH_P2PKH.toUpperCase());
++            expect(decodeBchAddress(lookAlike, 'mainnet')).toBeNull();
++        });
++    });
++
++    describe('canonicalPayoutAddress', () => {
++        it('maps every spelling of one script to one key', () => {
++            const spellings = [
++                CASH_P2PKH,
++                CASH_P2PKH.split(':')[1],
++                CASH_P2PKH.toUpperCase(),
++                CASH_P2PKH.split(':')[1].toUpperCase(),
++                LEGACY_P2PKH,
++            ];
++            for (const spelling of spellings) {
++                expect(canonicalPayoutAddress(spelling, 'mainnet', 'bch')).toEqual(CASH_P2PKH.split(':')[1]);
++            }
++            expect(canonicalPayoutAddress('bitcoincash:rr6m7j9njldwwzlg9v7v53unlr4jkmx6ey0k0ksnvy', 'mainnet', 'bch')).toEqual('pr6m7j9njldwwzlg9v7v53unlr4jkmx6eyguug74nh');
++            expect(canonicalPayoutAddress(LEGACY_P2SH, 'mainnet', 'bch')).toEqual(CASH_P2SH.split(':')[1]);
++        });
++
++        it('leaves Bitcoin addresses and invalid input unchanged', () => {
++            expect(canonicalPayoutAddress('BC1QAR0SRRR7XFKVY5L643LYDNW9RE59GTZZWF5MDQ', 'mainnet', 'btc')).toEqual('BC1QAR0SRRR7XFKVY5L643LYDNW9RE59GTZZWF5MDQ');
++            expect(canonicalPayoutAddress(LEGACY_P2PKH, 'mainnet', 'btc')).toEqual(LEGACY_P2PKH);
++            expect(canonicalPayoutAddress('junk', 'mainnet', 'bch')).toEqual('junk');
++        });
++    });
++
++    describe('checkCoinConfiguration', () => {
++        it('accepts Bitcoin settings without looking at the fee address', () => {
++            expect(checkCoinConfiguration({ NETWORK: 'mainnet', DEV_FEE_ADDRESS: 'anything' })).toBeNull();
++            expect(checkCoinConfiguration({ COIN: 'btc', NETWORK: 'mainnet' })).toBeNull();
++        });
++        it('accepts Bitcoin Cash with no fee address or a valid one', () => {
++            expect(checkCoinConfiguration({ COIN: 'bch', NETWORK: 'mainnet' })).toBeNull();
++            expect(checkCoinConfiguration({ COIN: 'bch', NETWORK: 'mainnet', DEV_FEE_ADDRESS: '' })).toBeNull();
++            expect(checkCoinConfiguration({ COIN: 'bch', NETWORK: 'mainnet', DEV_FEE_ADDRESS: CASH_P2PKH })).toBeNull();
++        });
++        it('reports a fee address that is not a Bitcoin Cash address', () => {
++            expect(checkCoinConfiguration({ COIN: 'bch', NETWORK: 'mainnet', DEV_FEE_ADDRESS: 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq' })).toContain('DEV_FEE_ADDRESS');
++            expect(checkCoinConfiguration({ COIN: 'bch', NETWORK: 'testnet', DEV_FEE_ADDRESS: CASH_P2PKH })).toContain('DEV_FEE_ADDRESS');
++        });
++        it('reports a bad network and throws for a bad coin', () => {
++            expect(checkCoinConfiguration({ COIN: 'bch', NETWORK: 'signet' })).toContain('NETWORK');
++            expect(() => checkCoinConfiguration({ COIN: 'doge', NETWORK: 'mainnet' })).toThrow();
++        });
++    });
++
++    describe('isWrongChain', () => {
++        it('flags a node on the other chain only', () => {
++            expect(isWrongChain('bch', FORK_BLOCK_HASHES.btc)).toBe(true);
++            expect(isWrongChain('btc', FORK_BLOCK_HASHES.bch)).toBe(true);
++            expect(isWrongChain('bch', FORK_BLOCK_HASHES.bch)).toBe(false);
++            expect(isWrongChain('btc', FORK_BLOCK_HASHES.btc)).toBe(false);
++            expect(isWrongChain('bch', FORK_BLOCK_HASHES.btc.toUpperCase())).toBe(true);
++            expect(isWrongChain('bch', 'some other hash')).toBe(false);
++            expect(isWrongChain('btc', undefined)).toBe(false);
++        });
++    });
++
++    describe('isValidPayoutAddress', () => {
++        it('keeps Bitcoin validation unchanged', () => {
++            expect(isValidPayoutAddress('bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq', 'mainnet', 'btc')).toBe(true);
++            expect(isValidPayoutAddress(CASH_P2PKH, 'mainnet', 'btc')).toBe(false);
++        });
++        it('validates Bitcoin Cash addresses', () => {
++            expect(isValidPayoutAddress(CASH_P2PKH, 'mainnet', 'bch')).toBe(true);
++            expect(isValidPayoutAddress(LEGACY_P2PKH, 'mainnet', 'bch')).toBe(true);
++            expect(isValidPayoutAddress('bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq', 'mainnet', 'bch')).toBe(false);
++        });
++    });
++});
+diff --git a/src/utils/coin.ts b/src/utils/coin.ts
+new file mode 100644
+index 0000000..868c828
+--- /dev/null
++++ b/src/utils/coin.ts
+@@ -0,0 +1,292 @@
++import { validate as validateBitcoinAddress } from 'bitcoin-address-validation';
++import * as bitcoinjs from 'bitcoinjs-lib';
++
++/**
++ * Chain selection.
++ *
++ * COIN=btc (default) keeps the stock Bitcoin behaviour.
++ * COIN=bch targets Bitcoin Cash: no SegWit, CashAddr payout addresses,
++ * and a block size limit in bytes in place of block weight.
++ */
++export type Coin = 'btc' | 'bch';
++
++export function parseCoin(value: string | undefined | null): Coin {
++    const coin = (value ?? '').toString().trim().toLowerCase();
++    if (coin === '' || coin === 'btc' || coin === 'bitcoin') {
++        return 'btc';
++    }
++    if (coin === 'bch' || coin === 'bitcoincash' || coin === 'bitcoin-cash') {
++        return 'bch';
++    }
++    throw new Error(`Invalid COIN configuration: ${value}`);
++}
++
++const CASHADDR_CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
++const CASHADDR_PREFIXES: { [network: string]: string } = {
++    mainnet: 'bitcoincash',
++    testnet: 'bchtest',
++    regtest: 'bchreg',
++};
++
++// Version byte type bits (https://reference.cash/protocol/blockchain/encoding/cashaddr)
++const CASHADDR_TYPE_P2PKH = 0;
++const CASHADDR_TYPE_P2SH = 1;
++const CASHADDR_TYPE_TOKEN_P2PKH = 2;
++const CASHADDR_TYPE_TOKEN_P2SH = 3;
++
++// Hash sizes selected by the low three bits of the version byte.
++const CASHADDR_HASH_SIZES = [20, 24, 28, 32, 40, 48, 56, 64];
++
++export interface IBchPayout {
++    type: 'p2pkh' | 'p2sh' | 'p2sh32';
++    hash: Buffer;
++    script: Buffer;
++    // Lower-case CashAddr with no prefix and a plain (not token-aware) type.
++    // Every spelling of one payout script maps to this one string. It has
++    // letters and digits only, so it is safe in URLs and worker names.
++    canonical: string;
++}
++
++function cashaddrPolymod(values: number[]): bigint {
++    const generators = [0x98f2bc8e61n, 0x79b76d99e2n, 0xf33e5fb3c4n, 0xae2eabe2a8n, 0x1e4f43e470n];
++    let checksum = 1n;
++    for (const value of values) {
++        const top = checksum >> 35n;
++        checksum = ((checksum & 0x07ffffffffn) << 5n) ^ BigInt(value);
++        for (let i = 0; i < generators.length; i++) {
++            if ((top >> BigInt(i)) & 1n) {
++                checksum ^= generators[i];
++            }
++        }
++    }
++    return checksum ^ 1n;
++}
++
++function convert5to8(data: number[]): Buffer | null {
++    let accumulator = 0;
++    let bits = 0;
++    const result: number[] = [];
++    for (const value of data) {
++        accumulator = (accumulator << 5) | value;
++        bits += 5;
++        while (bits >= 8) {
++            bits -= 8;
++            result.push((accumulator >> bits) & 0xff);
++        }
++        accumulator &= (1 << bits) - 1;
++    }
++    // Padding must be shorter than one 5-bit group and all zero.
++    if (bits >= 5 || accumulator !== 0) {
++        return null;
++    }
++    return Buffer.from(result);
++}
++
++function convert8to5(data: Buffer): number[] {
++    let accumulator = 0;
++    let bits = 0;
++    const result: number[] = [];
++    for (const value of data) {
++        accumulator = (accumulator << 8) | value;
++        bits += 8;
++        while (bits >= 5) {
++            bits -= 5;
++            result.push((accumulator >> bits) & 0x1f);
++        }
++        accumulator &= (1 << bits) - 1;
++    }
++    if (bits > 0) {
++        result.push((accumulator << (5 - bits)) & 0x1f);
++    }
++    return result;
++}
++
++function encodeCashAddress(prefix: string, addressType: number, hash: Buffer): string {
++    const versionByte = (addressType << 3) | CASHADDR_HASH_SIZES.indexOf(hash.length);
++    const payload = convert8to5(Buffer.concat([Buffer.from([versionByte]), hash]));
++    const prefixValues = [...prefix].map(char => char.charCodeAt(0) & 0x1f);
++    const checksum = cashaddrPolymod([...prefixValues, 0, ...payload, 0, 0, 0, 0, 0, 0, 0, 0]);
++    for (let i = 7; i >= 0; i--) {
++        payload.push(Number((checksum >> BigInt(5 * i)) & 0x1fn));
++    }
++    return `${prefix}:${payload.map(value => CASHADDR_CHARSET[value]).join('')}`;
++}
++
++function buildPayout(type: IBchPayout['type'], hash: Buffer, network: string): IBchPayout {
++    const addressType = type === 'p2pkh' ? CASHADDR_TYPE_P2PKH : CASHADDR_TYPE_P2SH;
++    return {
++        type,
++        hash,
++        script: payoutScript(type, hash),
++        canonical: encodeCashAddress(CASHADDR_PREFIXES[network], addressType, hash).split(':')[1]
++    };
++}
++
++function payoutScript(type: IBchPayout['type'], hash: Buffer): Buffer {
++    const { opcodes, script } = bitcoinjs;
++    switch (type) {
++        case 'p2pkh':
++            return script.compile([opcodes.OP_DUP, opcodes.OP_HASH160, hash, opcodes.OP_EQUALVERIFY, opcodes.OP_CHECKSIG]);
++        case 'p2sh':
++            return script.compile([opcodes.OP_HASH160, hash, opcodes.OP_EQUAL]);
++        case 'p2sh32':
++            return script.compile([opcodes.OP_HASH256, hash, opcodes.OP_EQUAL]);
++    }
++}
++
++function decodeCashAddress(address: string, network: string): IBchPayout | null {
++    const expectedPrefix = CASHADDR_PREFIXES[network];
++    if (expectedPrefix == null) {
++        return null;
++    }
++    // CashAddr forbids mixed case.
++    if (address !== address.toLowerCase() && address !== address.toUpperCase()) {
++        return null;
++    }
++    const lower = address.toLowerCase();
++    const separator = lower.lastIndexOf(':');
++    const prefix = separator === -1 ? expectedPrefix : lower.slice(0, separator);
++    const payload = separator === -1 ? lower : lower.slice(separator + 1);
++    if (prefix !== expectedPrefix || payload.length < 8) {
++        return null;
++    }
++
++    const values: number[] = [];
++    for (const char of payload) {
++        const value = CASHADDR_CHARSET.indexOf(char);
++        if (value === -1) {
++            return null;
++        }
++        values.push(value);
++    }
++
++    const prefixValues = [...prefix].map(char => char.charCodeAt(0) & 0x1f);
++    if (cashaddrPolymod([...prefixValues, 0, ...values]) !== 0n) {
++        return null;
++    }
++
++    const decoded = convert5to8(values.slice(0, -8));
++    if (decoded == null || decoded.length < 1) {
++        return null;
++    }
++    const version = decoded[0];
++    if ((version & 0x80) !== 0) {
++        return null;
++    }
++    const addressType = version >> 3;
++    const hash = decoded.subarray(1);
++    if (hash.length !== CASHADDR_HASH_SIZES[version & 0x07]) {
++        return null;
++    }
++
++    let type: IBchPayout['type'];
++    if ((addressType === CASHADDR_TYPE_P2PKH || addressType === CASHADDR_TYPE_TOKEN_P2PKH) && hash.length === 20) {
++        type = 'p2pkh';
++    } else if ((addressType === CASHADDR_TYPE_P2SH || addressType === CASHADDR_TYPE_TOKEN_P2SH) && hash.length === 20) {
++        type = 'p2sh';
++    } else if ((addressType === CASHADDR_TYPE_P2SH || addressType === CASHADDR_TYPE_TOKEN_P2SH) && hash.length === 32) {
++        type = 'p2sh32';
++    } else {
++        return null;
++    }
++    return buildPayout(type, hash, network);
++}
++
++function decodeLegacyAddress(address: string, network: string): IBchPayout | null {
++    // Bitcoin Cash keeps the Bitcoin base58 version bytes for legacy addresses.
++    const params = network === 'mainnet' ? bitcoinjs.networks.bitcoin
++        : network === 'testnet' ? bitcoinjs.networks.testnet
++            : network === 'regtest' ? bitcoinjs.networks.regtest
++                : null;
++    if (params == null) {
++        return null;
++    }
++    try {
++        const { version, hash } = bitcoinjs.address.fromBase58Check(address);
++        if (hash.length !== 20) {
++            return null;
++        }
++        if (version === params.pubKeyHash) {
++            return buildPayout('p2pkh', hash, network);
++        }
++        if (version === params.scriptHash) {
++            return buildPayout('p2sh', hash, network);
++        }
++    } catch (e) {
++        return null;
++    }
++    return null;
++}
++
++/**
++ * Decodes a Bitcoin Cash payout address. Accepts CashAddr with or without
++ * its prefix, and legacy base58 P2PKH or P2SH. Bech32 (SegWit) addresses are
++ * rejected: Bitcoin Cash has no SegWit, so coins sent to one are not safe.
++ */
++export function decodeBchAddress(address: string, network: string): IBchPayout | null {
++    if (typeof address !== 'string' || address.length === 0 || address.length > 120) {
++        return null;
++    }
++    // Printable ASCII only: some non-ASCII characters lower-case to ASCII letters.
++    if (!/^[\x21-\x7e]+$/.test(address)) {
++        return null;
++    }
++    return decodeCashAddress(address, network) ?? decodeLegacyAddress(address, network);
++}
++
++export function isValidPayoutAddress(address: string, network: string, coin: Coin): boolean {
++    if (coin === 'bch') {
++        return decodeBchAddress(address, network) != null;
++    }
++    return validateBitcoinAddress(address, network as any);
++}
++
++/**
++ * The string used as the address key in the database, the API and
++ * notifications. Bitcoin addresses are returned unchanged. A Bitcoin Cash
++ * address has many spellings (prefix or none, upper case, token-aware,
++ * legacy), so all of them are mapped to one canonical CashAddr, written
++ * in lower case with no prefix.
++ */
++export function canonicalPayoutAddress(address: string, network: string, coin: Coin): string {
++    if (coin !== 'bch') {
++        return address;
++    }
++    return decodeBchAddress(address, network)?.canonical ?? address;
++}
++
++/**
++ * Checks the chain settings before the pool starts. Returns a message that
++ * describes the first problem, or null. An invalid COIN throws.
++ */
++export function checkCoinConfiguration(env: { [key: string]: string | undefined }): string | null {
++    const coin = parseCoin(env.COIN);
++    if (coin !== 'bch') {
++        return null;
++    }
++    const network = env.NETWORK;
++    if (CASHADDR_PREFIXES[network] == null) {
++        return `Invalid NETWORK configuration for Bitcoin Cash: ${network}`;
++    }
++    const devFeeAddress = env.DEV_FEE_ADDRESS;
++    if (devFeeAddress != null && devFeeAddress.length > 0 && decodeBchAddress(devFeeAddress, network) == null) {
++        return `DEV_FEE_ADDRESS is not a Bitcoin Cash ${network} address: ${devFeeAddress}`;
++    }
++    return null;
++}
++
++// The first block after the Bitcoin / Bitcoin Cash split, on each chain.
++export const FORK_HEIGHT = 478559;
++export const FORK_BLOCK_HASHES: { [coin in Coin]: string } = {
++    btc: '00000000000000000019f112ec0a9982926f1258cdcc558dd7c3b7e5dc7fa148',
++    bch: '000000000000000000651ef99cb9fcbe0dadde1d424bd9f15ff20136191a5eec',
++};
++
++/**
++ * Given the mainnet block hash at FORK_HEIGHT that the node reports, says
++ * whether the node is on the other chain than the one COIN selects.
++ */
++export function isWrongChain(coin: Coin, forkBlockHash: string): boolean {
++    const other: Coin = coin === 'bch' ? 'btc' : 'bch';
++    return typeof forkBlockHash === 'string' && forkBlockHash.toLowerCase() === FORK_BLOCK_HASHES[other];
++}
+diff --git a/test/models/BchTemplate.ts b/test/models/BchTemplate.ts
+new file mode 100644
+index 0000000..86d3fc3
+--- /dev/null
++++ b/test/models/BchTemplate.ts
+@@ -0,0 +1,41 @@
++// A Bitcoin Cash Node 29.1.0 regtest block template with four mempool transactions.
++// The height is changed to a mainnet-sized value, so that BIP34 uses a 3-byte push.
++export const BCH_TEMPLATE = {
++    "version": 536870912,
++    "previousblockhash": "000005425e2d00f73061090effeb83f6461347e7576c2efcbb61cb0154a26f3a",
++    "coinbasevalue": 5000000900,
++    "mintime": 1796957706,
++    "curtime": 1796960907,
++    "bits": "207fffff",
++    "transactions": [
++        {
++            "data": "02000000011188eaf8311da4bf55d46135a9702451eefcbdbbb99d8b39b10e39d05ffae1c4000000006a47304402206ab96bfc2efa62301e1dfedce7c6c96960ba874035c9d9295dd9112da94e2fed022059d2b26962cd14ccb7b1c2f218751428c2ade9aa30ffd4b32b28ee1144f623b54121034a0b24ee9684d719352acb0bfd132d61b2cd02a6536e694cc69d7ceb59ae8cbbfeffffff0280969800000000001976a91429ca381923b86db2a90f7d6a18aac3cfde19436d88ac1f3a5808000000001976a9141f4a61677532993c775f0d20540969ed709f271988ac70000000",
++            "txid": "17fab7ac3e6a9ed0736a58341b7b3b3cab7bd5a4c6c7447e48aa3adb17783fce",
++            "hash": "17fab7ac3e6a9ed0736a58341b7b3b3cab7bd5a4c6c7447e48aa3adb17783fce",
++            "fee": 225,
++            "sigops": 1
++        },
++        {
++            "data": "020000000183a6ec7d97d67b4f685e3cd0d839c737048a86e59c3e3fe9de7d15ef6551c70b000000006a47304402200d729b8866e02c1f6380409677b612ecc0b5d63df270d20b7c9fc765ba2540f70220081b22fd2461121bf64b0bd9fce01611e4d8f80d6f60c95a675d8aff873162034121036d1f82221e3cdce10c44b2704b39adc1a02c9b9eb0d9b39dcb6cce3bd4fd29d3feffffff02005a6202000000001976a914026bb488715c4d8d377f0e1659ac9d0402fc8bd988ac1f97a327010000001976a914b6f25135a19334fa003135ee13708c14a0e3284588ac70000000",
++            "txid": "6d33712e6d4f9a449a5b67815bb35c0ffa0a0bb4027fc5bbfc6c7d7d47d852ea",
++            "hash": "6d33712e6d4f9a449a5b67815bb35c0ffa0a0bb4027fc5bbfc6c7d7d47d852ea",
++            "fee": 225,
++            "sigops": 1
++        },
++        {
++            "data": "02000000011188eaf8311da4bf55d46135a9702451eefcbdbbb99d8b39b10e39d05ffae1c4010000006a473044022059e287311267e1a2aa3bb060e51b2dbb6a98b5843644b0795031adb7a2fd715d02200ab163ea1aeb8ceebbd902c862d145d1ef4fda7df7709f3b0511225e00ec8f914121027a3c38d1a50ef8bad113b5f3e21c0ee91c4802c7dfb01ae9583d651e07d4d978feffffff02002d3101000000001976a91477d5213c498c44bf446b6eee2cbd25cbc8ca845d88acbef1e31f010000001976a9145ed1f640d1d5452560e3d45b6711e29c7928b41788ac70000000",
++            "txid": "9cf2f7dc8fe453de53c3688c0669d6dee57a73cdaad918f46912a87673b32720",
++            "hash": "9cf2f7dc8fe453de53c3688c0669d6dee57a73cdaad918f46912a87673b32720",
++            "fee": 225,
++            "sigops": 1
++        },
++        {
++            "data": "020000000111bbd583f6df9b06ab7c3814928b9b2fb47e749fce9cc03321b20a55fb408183000000006a473044022054f7643cebd01494a3b5e20bb0b7f5d72e6093ae43af06c655a1ac8a0f25aecf02202635b05de3fcf75ed24ae75b0c2dfcf63f43b32d203772d86b9f00ba717611244121036d1f82221e3cdce10c44b2704b39adc1a02c9b9eb0d9b39dcb6cce3bd4fd29d3feffffff0280c3c901000000001976a9144e29dbfb921abf4dd7d4e85de7cdb436e20a12ec88ac9f2d3c28010000001976a91404fe163ba2b08dbc5f3050595fb0e271881fec4588ac70000000",
++            "txid": "cb285d4a4581d38e29b1d5954b7a21fcd5506ec00f97c7a8692fa5dea5feedaf",
++            "hash": "cb285d4a4581d38e29b1d5954b7a21fcd5506ec00f97c7a8692fa5dea5feedaf",
++            "fee": 225,
++            "sigops": 1
++        }
++    ],
++    "height": 950000
++};
