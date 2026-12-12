@@ -29,11 +29,15 @@ The patch adds one setting, `COIN`. The default, `btc`, keeps the upstream behav
   to the node once.
 - Writes the statistics of an accepted share in the background, in the order of the shares, so that
   a slow database does not delay the next share. Each record keeps the difficulty and the time that
-  its share came in with, and the hashrate of the connection comes from those times. Upstream
-  finishes this write before it reads the next line from the miner.
+  its share came in with, and the hashrate of the connection and the time of the next save come
+  from those times. For a share that is a block, they are the values from before the block goes to
+  the node. Upstream finishes this write before it reads the next line from the miner.
 - Keeps running when the difficulty check, which runs each minute for each miner, fails. Shares
   that give no time span, for example after a database stall, give no new difficulty. Upstream
   ends the pool process on this error.
+- Keeps running when the database fails at the moment that a miner disconnects. The pool writes
+  the error to its log and still releases the job subscription and the timers of that connection.
+  Upstream ends the pool process on this error.
 - Runs each step of the block record on its own: the notification still goes out when the pool
   cannot save the block in its database.
 - Sends a block to the node again when the `submitblock` call fails, for example on a timeout or
@@ -95,7 +99,7 @@ npm install
 npx jest
 ```
 
-The test run reports 20 suites and 435 tests.
+The test run reports 20 suites and 442 tests.
 
 ## Configure the pool
 
@@ -167,9 +171,11 @@ Exit code 0 means every requested check passed.
   `clean_jobs`, and the poll then sends a second job with `clean_jobs` and drops the first one. A
   share for the first job that arrives after that gets the answer "Job not found", also when it is
   a block. The window is a few milliseconds.
-- As in upstream Public Pool, a database error at the moment that a miner disconnects can end the
-  pool process. The container starts it again. A block that the pool was still sending to the
-  node is in the log (see above).
+- As in upstream Public Pool, a database error in one of the pool's regular cleanup jobs can end
+  the pool process. The jobs run each five minutes, each hour, and each day. The container starts
+  the pool again.
+- The pool writes a block to its log after the first `submitblock` call returns, not before. If
+  the pool process ends while that first call waits for the node, the log does not have the block.
 - The reply to a block share waits for the first `submitblock` call, for at most the RPC time
   limit. Lines that the miner sent in the same piece of data wait with it.
 - As in upstream Public Pool, a job is good for five minutes unless a new block comes first. The
@@ -195,6 +201,9 @@ Exit code 0 means every requested check passed.
 
 ## Change history
 
+- **v7:** Changes after two reviews of v6: the time of the statistics save comes from the times of
+  the shares, the record of a block share keeps the difficulty and time from before the block goes
+  to the node, and a database error at the end of a connection does not end the pool.
 - **v6:** Changes after one more review of v5: the hashrate of a connection comes from the times
   of its shares, a template that the pool could not read leaves no trace in the comparison with
   the next template, and the last log line after the `submitblock` attempts is written for every
