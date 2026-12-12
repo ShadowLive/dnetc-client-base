@@ -29,7 +29,8 @@ The patch adds one setting, `COIN`. The default, `btc`, keeps the upstream behav
   to the node once.
 - Writes the statistics of an accepted share in the background, in the order of the shares, so that
   a slow database does not delay the next share. Each record keeps the difficulty and the time that
-  its share came in with. Upstream finishes this write before it reads the next line from the miner.
+  its share came in with, and the hashrate of the connection comes from those times. Upstream
+  finishes this write before it reads the next line from the miner.
 - Keeps running when the difficulty check, which runs each minute for each miner, fails. Shares
   that give no time span, for example after a database stall, give no new difficulty. Upstream
   ends the pool process on this error.
@@ -94,7 +95,7 @@ npm install
 npx jest
 ```
 
-The test run reports 20 suites and 419 tests.
+The test run reports 20 suites and 435 tests.
 
 ## Configure the pool
 
@@ -156,25 +157,16 @@ Exit code 0 means every requested check passed.
 - The check for a JSON-RPC answer applies to answers with an HTTP success status. Bitcoin Cash Node
   sends its errors with an HTTP error status, and the pool takes the error code from them as it is.
   Connect the pool to the node directly, not through a proxy that can answer in the node's place.
-- After the share records waited for the database, the hashrate that the pool shows can be wrong
-  for some minutes. The records themselves have the correct difficulty and time.
-- For the first shares on a new connection, the hashrate that the pool shows can be much too high,
-  or empty in the API. The next share corrects it.
 - As in upstream Public Pool, the pool rounds a suggested difficulty with 32-bit arithmetic. A
   suggestion of 2^31 or more gives a wrong difficulty, or none. This needs five or more shares
   within about one millisecond and no share after them before the next check. The check one minute
   later corrects it.
-- If the pool cannot read a transaction in a template, and the node then sends the same
-  transaction ID with correct data at the same job time, the pool sends no new job until the next
-  template change. Bitcoin Cash Node does not send such templates.
-- The last log line after nine `submitblock` attempts is not written when the last answer is not
-  text and not an object. The block is in the log from the first attempt.
 - A share line that a miner sends without a line end before it disconnects is not read.
 - As in upstream Public Pool, the pool learns of a new block from a poll each 500 ms. If the
   regular template refresh sees the new block first, the pool sends a job for it without
-  `clean_jobs`, and the poll then sends a second job with `clean_jobs` and drops the first one. A share for the first job
-  that arrives after that gets the answer "Job not found", also when it is a block. The window is
-  a few milliseconds.
+  `clean_jobs`, and the poll then sends a second job with `clean_jobs` and drops the first one. A
+  share for the first job that arrives after that gets the answer "Job not found", also when it is
+  a block. The window is a few milliseconds.
 - As in upstream Public Pool, a database error at the moment that a miner disconnects can end the
   pool process. The container starts it again. A block that the pool was still sending to the
   node is in the log (see above).
@@ -203,6 +195,10 @@ Exit code 0 means every requested check passed.
 
 ## Change history
 
+- **v6:** Changes after one more review of v5: the hashrate of a connection comes from the times
+  of its shares, a template that the pool could not read leaves no trace in the comparison with
+  the next template, and the last log line after the `submitblock` attempts is written for every
+  kind of missing answer.
 - **v5:** Changes after two more reviews: a share record keeps the difficulty and time of its
   share, the difficulty check cannot end the pool, stricter checks of the node's answers and of
   each block template, no template from or to the database, and a clean job after a template that
