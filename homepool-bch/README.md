@@ -99,7 +99,7 @@ npm install
 npx jest
 ```
 
-The test run reports 20 suites and 442 tests.
+The test run reports 20 suites and 447 tests.
 
 ## Configure the pool
 
@@ -178,6 +178,9 @@ Exit code 0 means every requested check passed.
   the pool process ends while that first call waits for the node, the log does not have the block.
 - The reply to a block share waits for the first `submitblock` call, for at most the RPC time
   limit. Lines that the miner sent in the same piece of data wait with it.
+- The statistics record of a block share is written after the node answers. If the miner sends
+  another share in that time, that share is recorded first, and the block share is then counted at
+  the time of that share, not at its own time.
 - As in upstream Public Pool, a job is good for five minutes unless a new block comes first. The
   pool sends a new job each minute. A share for a job that is older than five minutes gets the
   answer "Job not found", also when it is a block.
@@ -201,6 +204,8 @@ Exit code 0 means every requested check passed.
 
 ## Change history
 
+- **v8:** Changes after two reviews of v7: the times of the share records do not go back when the
+  record of a block share comes after the record of a later share. v7 was not deployed.
 - **v7:** Changes after two reviews of v6: the time of the statistics save comes from the times of
   the shares, the record of a block share keeps the difficulty and time from before the block goes
   to the node, and a database error at the end of a connection does not end the pool.

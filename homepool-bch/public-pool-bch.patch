@@ -440,10 +440,10 @@ index ad4bc91..96f9c74 100644
              case AddressType.p2wpkh: {
 diff --git a/src/models/StratumV1Client.bch.spec.ts b/src/models/StratumV1Client.bch.spec.ts
 new file mode 100644
-index 0000000..f9ae2e8
+index 0000000..fef847d
 --- /dev/null
 +++ b/src/models/StratumV1Client.bch.spec.ts
-@@ -0,0 +1,1036 @@
+@@ -0,0 +1,1062 @@
 +import { ConfigService } from '@nestjs/config';
 +import * as bitcoinjs from 'bitcoinjs-lib';
 +import { Test, TestingModule } from '@nestjs/testing';
@@ -510,7 +510,7 @@ index 0000000..f9ae2e8
 +    const emitMessage = (message: string) => socketEmitter(Buffer.from(`${message}\n`));
 +    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 +    // Waits until the condition is true. The time limit is only for a test that fails.
-+    async function until(condition: () => boolean, limit = 20000) {
++    async function until(condition: () => boolean, limit = 4000) {
 +        const end = Date.now() + limit;
 +        while (!condition() && Date.now() < end) {
 +            await wait(5);
@@ -1327,6 +1327,31 @@ index 0000000..f9ae2e8
 +            expect(time.getTime()).toBeLessThan(answered);
 +        });
 +
++        it('accepts a block share by the session difficulty from before the first attempt on Bitcoin Cash', async () => {
++            await createClient(BCH, BCH_TEMPLATE);
++            const clientService = moduleRef.get<ClientService>(ClientService);
++            jest.spyOn(clientService, 'insert').mockResolvedValue(entity() as any);
++            jest.spyOn(clientService, 'updateBestDifficultyIfHigher').mockResolvedValue(undefined);
++            jest.spyOn(addressSettings, 'updateBestDifficultyIfHigher').mockResolvedValue(undefined);
++            await connect(`${ADDRESS_A}.rig`);
++            (client as any).sessionDifficulty = 1e-13;
++            // A block on this test chain, and less than the session difficulty that comes next.
++            shareDifficulty(1);
++            const addShares = jest.spyOn((client as any).statistics, 'addShares').mockResolvedValue(undefined);
++            let answer: (result: string) => void;
++            (bitcoinRpcService.SUBMIT_BLOCK as jest.Mock).mockImplementation(() => new Promise<string>(resolve => { answer = resolve; }));
++
++            emitMessage(submit(`${ADDRESS_A}.rig`));
++            await until(() => (bitcoinRpcService.SUBMIT_BLOCK as jest.Mock).mock.calls.length === 1);
++            (client as any).sessionDifficulty = 5;
++            answer('SUCCESS!');
++            await until(() => addShares.mock.calls.length === 1);
++
++            expect(writes()).toContain(ACCEPTED);
++            expect(writes()).not.toContain(TOO_LOW);
++            expect((addShares.mock.calls[0] as any[])[1]).toEqual(1e-13);
++        });
++
 +        describe('the end of a connection with a database that fails', () => {
 +
 +            async function endWithFailingDatabase(settings: { [key: string]: string }, template: any, user: string) {
@@ -1335,15 +1360,16 @@ index 0000000..f9ae2e8
 +                const clientService = moduleRef.get<ClientService>(ClientService);
 +                jest.spyOn(clientService, 'delete').mockRejectedValue(new Error('SQLITE_IOERR: disk I/O error'));
 +                const unsubscribe = jest.spyOn((client as any).stratumSubscription, 'unsubscribe');
-+                const clearInterval = jest.spyOn(global, 'clearInterval');
-+                const timers = (client as any).backgroundWork.length;
-+                expect(timers).toBeGreaterThan(0);
++                // The timers of the connection, as Node.js made them.
++                const timers: { _destroyed: boolean }[] = (client as any).backgroundWork;
++                expect(timers.length).toBeGreaterThan(0);
++                expect(timers.some(timer => timer._destroyed)).toBe(false);
 +                let error: any = null;
 +                await client.destroy().catch(e => { error = e; });
-+                const released = { subscription: unsubscribe.mock.calls.length, timers: clearInterval.mock.calls.length };
++                const released = { subscription: unsubscribe.mock.calls.length, timers: timers.filter(timer => timer._destroyed).length };
 +                // The end of the test closes the client again, with a database that works.
 +                (clientService.delete as jest.Mock).mockRestore();
-+                return { error, released, timers };
++                return { error, released, timers: timers.length };
 +            }
 +
 +            it('does not fail on Bitcoin Cash, and releases the subscription and the timers', async () => {
@@ -1837,10 +1863,10 @@ index 541fe96..a0742bd 100644
          }
 diff --git a/src/models/StratumV1ClientStatistics.bch.spec.ts b/src/models/StratumV1ClientStatistics.bch.spec.ts
 new file mode 100644
-index 0000000..23e3cb8
+index 0000000..ddb6bc1
 --- /dev/null
 +++ b/src/models/StratumV1ClientStatistics.bch.spec.ts
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,277 @@
 +import { StratumV1ClientStatistics } from './StratumV1ClientStatistics';
 +
 +// What the Bitcoin Cash path of the client uses: the time of a share as
@@ -1927,13 +1953,45 @@ index 0000000..23e3cb8
 +            expect(statistics.hashRate).toEqual((1536 * HASHES) / 4);
 +        });
 +
-+        it('does not change for a share with a time before the first share', async () => {
++        it('counts a share with a time before the share before it at the time of that share', async () => {
 +            await statistics.addShares(client, 512, new Date(start + 5000));
 +            await statistics.addShares(client, 512, new Date(start + 7000));
++            expect(statistics.hashRate).toEqual((1024 * HASHES) / 2);
++            // The record of a block share, which waited for the node.
++            await statistics.addShares(client, 512, new Date(start + 3000));
++            expect(statistics.hashRate).toEqual((1536 * HASHES) / 2);
++            expect(statistics.submissionCache.map(share => share.time.getTime() - start)).toEqual([5000, 7000, 7000]);
++            // The next share counts from its own time.
++            await statistics.addShares(client, 512, new Date(start + 9000));
++            expect(statistics.hashRate).toEqual((2048 * HASHES) / 4);
++        });
++
++        it('does not change for a share with a time before the first share', async () => {
++            await statistics.addShares(client, 512, new Date(start + 5000));
 +            const hashRateBefore = statistics.hashRate;
-+            expect(hashRateBefore).toEqual((1024 * HASHES) / 2);
 +            await statistics.addShares(client, 512, new Date(start + 3000));
 +            expect(statistics.hashRate).toEqual(hashRateBefore);
++            expect(statistics.hashRate).not.toEqual(Infinity);
++        });
++
++        it('keeps a share with a time in the time slot before in the current time slot', async () => {
++            const slot = 600000;
++            const service = (statistics as any).clientStatisticsService;
++            // Three shares at the end of a time slot, and one in the next.
++            await statistics.addShares(client, 512, new Date(start + slot - 26000));
++            await statistics.addShares(client, 512, new Date(start + slot - 16000));
++            await statistics.addShares(client, 512, new Date(start + slot - 6000));
++            await statistics.addShares(client, 512, new Date(start + slot - 900));
++            expect(service.insert).toHaveBeenCalledTimes(2);
++            // A block share from the end of the time slot before. Its record waited for the node.
++            await statistics.addShares(client, 512, new Date(start + slot - 1100));
++            await statistics.addShares(client, 512, new Date(start + slot + 9000));
++            await statistics.addShares(client, 512, new Date(start + slot + 79000));
++            // One row for each time slot, and no row is written again for the time slot before.
++            expect(service.insert).toHaveBeenCalledTimes(2);
++            expect(service.insert.mock.calls.map(call => call[0].time)).toEqual([start - 1000, start - 1000 + slot]);
++            const updates = service.update.mock.calls.map(call => [call[0].time, call[0].shares, call[0].acceptedCount]);
++            expect(updates).toEqual([[start - 1000, 1536, 3], [start - 1000 + slot, 2048, 4]]);
 +        });
 +
 +        it('counts from the time of the first share of the time slot before', async () => {
@@ -2005,6 +2063,38 @@ index 0000000..23e3cb8
 +            jest.useRealTimers();
 +        });
 +
++        it('counts the minute from the end of the database call', async () => {
++            // The first write takes 30 seconds.
++            service.insert.mockImplementationOnce(async () => { jest.setSystemTime(Date.now() + 30000); });
++            await statistics.addShares(client, 512);
++            // 70 seconds after the start of that call, and 40 seconds after its end.
++            jest.setSystemTime(Date.now() + 40000);
++            await statistics.addShares(client, 512);
++            expect(service.update).not.toHaveBeenCalled();
++            // 61 seconds after its end. This write takes 30 seconds too.
++            service.update.mockImplementationOnce(async () => { jest.setSystemTime(Date.now() + 30000); });
++            jest.setSystemTime(Date.now() + 21000);
++            await statistics.addShares(client, 512);
++            expect(service.update).toHaveBeenCalledTimes(1);
++            jest.setSystemTime(Date.now() + 40000);
++            await statistics.addShares(client, 512);
++            expect(service.update).toHaveBeenCalledTimes(1);
++        });
++
++        it('counts the minute in a new time slot from the end of the database calls', async () => {
++            await statistics.addShares(client, 512);
++            // The next time slot. The update and the insert take 20 seconds each.
++            service.update.mockImplementationOnce(async () => { jest.setSystemTime(Date.now() + 20000); });
++            service.insert.mockImplementationOnce(async () => { jest.setSystemTime(Date.now() + 20000); });
++            jest.setSystemTime(Date.now() + 600000);
++            await statistics.addShares(client, 512);
++            expect(service.update).toHaveBeenCalledTimes(1);
++            // 65 seconds after the start of those calls, and 25 seconds after their end.
++            jest.setSystemTime(Date.now() + 25000);
++            await statistics.addShares(client, 512);
++            expect(service.update).toHaveBeenCalledTimes(1);
++        });
++
 +        it('comes after a minute between the calls', async () => {
 +            await statistics.addShares(client, 512);
 +            jest.setSystemTime(Date.now() + 59000);
@@ -2055,10 +2145,20 @@ index 0000000..23e3cb8
 +    });
 +});
 diff --git a/src/models/StratumV1ClientStatistics.ts b/src/models/StratumV1ClientStatistics.ts
-index d00410a..d003d7a 100644
+index d00410a..22ff440 100644
 --- a/src/models/StratumV1ClientStatistics.ts
 +++ b/src/models/StratumV1ClientStatistics.ts
-@@ -31,11 +31,16 @@ export class StratumV1ClientStatistics {
+@@ -22,6 +22,9 @@ export class StratumV1ClientStatistics {
+ 
+     private previousShares: number = 0;
+ 
++    // The time of the last share that came with its own time.
++    private lastGivenTime: Date = null;
++
+     constructor(
+         private readonly clientStatisticsService: ClientStatisticsService
+     ) {
+@@ -31,11 +34,26 @@ export class StratumV1ClientStatistics {
  
      // We don't want to save them here because it can be DB intensive, instead do it every once in
      // awhile with saveShares()
@@ -2067,8 +2167,18 @@ index d00410a..d003d7a 100644
 +    // default is the time of this call, as upstream. With 'time', the
 +    // hashrate and the time of the last save also come from the times of
 +    // the shares, and shares that give no time span do not change the
-+    // hashrate.
++    // hashrate. The times do not go back: a share with a time before the
++    // share that was recorded before it takes the time of that share. The
++    // record of a block share can come after the records of later shares,
++    // because it waits for the node.
 +    public async addShares(client: ClientEntity, targetDifficulty: number, time?: Date) {
++
++        if (time != null) {
++            if (this.lastGivenTime != null && time.getTime() < this.lastGivenTime.getTime()) {
++                time = this.lastGivenTime;
++            }
++            this.lastGivenTime = time;
++        }
  
          // 10 min
          var coeff = 1000 * 60 * 10;
@@ -2077,7 +2187,7 @@ index d00410a..d003d7a 100644
          var timeSlot = new Date(Math.floor(date.getTime() / coeff) * coeff).getTime();
  
          if (this.submissionCache.length > CACHE_SIZE) {
-@@ -49,8 +54,8 @@ export class StratumV1ClientStatistics {
+@@ -49,8 +67,8 @@ export class StratumV1ClientStatistics {
  
          if (this.currentTimeSlot == null) {
              // First record, insert it
@@ -2088,7 +2198,7 @@ index d00410a..d003d7a 100644
              this.currentTimeSlot = timeSlot;
              this.shares += targetDifficulty;
              this.acceptedCount++;
-@@ -62,7 +67,7 @@ export class StratumV1ClientStatistics {
+@@ -62,7 +80,7 @@ export class StratumV1ClientStatistics {
                  clientName: client.clientName,
                  sessionId: client.sessionId
              });
@@ -2097,7 +2207,7 @@ index d00410a..d003d7a 100644
          } else if (this.currentTimeSlot != timeSlot) {
              // Transitioning to a new time slot,
              // First update the old time slot with the latest data
-@@ -76,7 +81,7 @@ export class StratumV1ClientStatistics {
+@@ -76,7 +94,7 @@ export class StratumV1ClientStatistics {
              });
  			 this.previousShares = this.shares;
              this.previousTimeSlotTime = this.currentTimeSlotTime;
@@ -2106,7 +2216,7 @@ index d00410a..d003d7a 100644
              // Set the new time slot and add incoming shares then insert it
              this.currentTimeSlot = timeSlot;
              this.shares = targetDifficulty;
-@@ -89,7 +94,7 @@ export class StratumV1ClientStatistics {
+@@ -89,7 +107,7 @@ export class StratumV1ClientStatistics {
                  clientName: client.clientName,
                  sessionId: client.sessionId
              });
@@ -2115,7 +2225,7 @@ index d00410a..d003d7a 100644
          } else if ((date.getTime() - 60 * 1000) > this.lastSave) {
              // If we haven't saved for a minute, update the table
              this.shares += targetDifficulty;
-@@ -102,21 +107,26 @@ export class StratumV1ClientStatistics {
+@@ -102,21 +120,26 @@ export class StratumV1ClientStatistics {
                  clientName: client.clientName,
                  sessionId: client.sessionId
              });
@@ -2146,7 +2256,7 @@ index d00410a..d003d7a 100644
  
          // miner hasn't submitted shares in one minute
          if (this.submissionCache.length < 5) {
-@@ -132,6 +142,9 @@ export class StratumV1ClientStatistics {
+@@ -132,6 +155,9 @@ export class StratumV1ClientStatistics {
              return pre;
          }, 0);
          const diffSeconds = (this.submissionCache[this.submissionCache.length - 1].time.getTime() - this.submissionCache[0].time.getTime()) / 1000;
