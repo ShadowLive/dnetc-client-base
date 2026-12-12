@@ -181,6 +181,9 @@ Exit code 0 means every requested check passed.
 - The statistics record of a block share is written after the node answers. If the miner sends
   another share in that time, that share is recorded first, and the block share is then counted at
   the time of that share, not at its own time.
+- The times of the share records of a connection do not go back. If the clock of the pool host is
+  set back, the statistics and the difficulty adjustment of each connection stop until the clock
+  passes the old time again, or until the miner connects again. Shares and blocks are not affected.
 - As in upstream Public Pool, a job is good for five minutes unless a new block comes first. The
   pool sends a new job each minute. A share for a job that is older than five minutes gets the
   answer "Job not found", also when it is a block.
